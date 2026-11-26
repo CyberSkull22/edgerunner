@@ -49,6 +49,8 @@ tr.new{animation:flash 2.5s ease-out}
 .mono{font-family:var(--mono);font-size:12px}
 .tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;background:var(--chip);color:var(--muted)}
 .v-validated,.v-alive{color:var(--ok)}.v-rejected_oos{color:var(--warn)}.v-decayed,.v-dead{color:var(--bad)}.v-rejected,.v-insufficient{color:var(--muted)}
+.v-passing{color:var(--ok)}.v-failing,.v-closed{color:var(--bad)}.v-inconclusive{color:var(--warn)}.v-warming{color:var(--muted)}
+.kpi.paper .v{color:var(--accent)}
 .pos{color:var(--ok)}.neg{color:var(--bad)}
 select,button{background:var(--chip);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit;font-size:12px;cursor:pointer}
 .tabs{display:flex;gap:2px}
@@ -85,6 +87,7 @@ select,button{background:var(--chip);color:var(--ink);border:1px solid var(--lin
     <span class="step" data-s="research">Recherche</span><span class="arrow">›</span>
     <span class="step" data-s="evaluate">Backtest & éval.</span><span class="arrow">›</span>
     <span class="step" data-s="revalidate">Revalidation</span><span class="arrow">›</span>
+    <span class="step" data-s="paper">Paper</span><span class="arrow">›</span>
     <span class="step" data-s="idle">Repos</span>
   </div>
   <span class="sp"></span>
@@ -95,6 +98,7 @@ select,button{background:var(--chip);color:var(--ink);border:1px solid var(--lin
   <section class="kpis" id="kpis">
     <div class="kpi alive"><div class="l">Edges vivants</div><div class="v" data-k="alive">0</div><div class="s" id="s-alive"></div></div>
     <div class="kpi grave"><div class="l">Cimetière</div><div class="v" data-k="buried">0</div><div class="s" id="s-grave"></div></div>
+    <div class="kpi paper"><div class="l">Paper trading</div><div class="v" data-k="paper">0</div><div class="s" id="s-paper"></div></div>
     <div class="kpi"><div class="l">Hypothèses testées</div><div class="v" data-k="tested">0</div><div class="s" id="s-tested"></div></div>
     <div class="kpi"><div class="l">Taux de validation</div><div class="v" data-k="rate" data-fmt="pct2">0</div><div class="s" id="s-rate"></div></div>
     <div class="kpi"><div class="l">Séries suivies</div><div class="v" data-k="series">0</div><div class="s" id="s-series"></div></div>
@@ -120,6 +124,7 @@ select,button{background:var(--chip);color:var(--ink);border:1px solid var(--lin
       <h2>
         <div class="tabs" id="tabs">
           <button class="tab on" data-t="alive">Edges vivants<span class="c" id="c-alive">0</span></button>
+          <button class="tab" data-t="paper">Paper<span class="c" id="c-paper">0</span></button>
           <button class="tab" data-t="grave">Cimetière<span class="c" id="c-grave">0</span></button>
           <button class="tab" data-t="near">Quasi-edges<span class="c" id="c-near">0</span></button>
           <button class="tab" data-t="all">Tous</button>
@@ -195,6 +200,9 @@ async function loadSummary(){
   $("#tput").textContent = `${summary.throughput_per_min.toFixed(0)} hyp/min`;
   $("#c-alive").textContent = int(reg.alive || 0); $("#c-grave").textContent = int(reg.buried || 0);
   $("#c-near").textContent = int(v.rejected_oos || 0);
+  const pp = summary.paper || {};
+  setKpi("paper", pp.open || 0); $("#c-paper").textContent = int(pp.open || 0);
+  $("#s-paper").textContent = `${int(pp.open_passing || 0)} passent · ${int(pp.open_failing || 0)} échouent · ${int(pp.closed || 0)} clos`;
   $("#failing").textContent = summary.assets.failing ? `${summary.assets.failing} en échec` : "OK";
   $("#updated").textContent = "maj " + new Date().toLocaleTimeString("fr-FR");
 }
@@ -225,6 +233,8 @@ async function loadEvents(){
     if (e.message.startsWith("EDGE validé")) toast("Nouvel edge validé", e.message.replace("EDGE validé: ", ""));
     else if (e.message.startsWith("Edge mort")) toast("Edge enterré au cimetière", e.message.replace(/^Edge mort /, ""), "died");
     else if (e.message.startsWith("Edge ressuscité")) toast("Edge ressuscité", e.message.replace("Edge ressuscité: ", ""));
+    else if (e.message.startsWith("Paper ouvert")) toast("Edge envoyé en paper trading", e.message.replace("Paper ouvert: ", ""));
+    else if (e.message.startsWith("Paper coupé") || e.message.startsWith("Paper failing")) toast("Paper trading en échec", e.message, "died");
   }
   if (events.length) lastEventId = Math.max(lastEventId ?? 0, ...events.map(e => e.id));
   $("#events tbody").innerHTML = events.map(e => `<tr class="${newIds.has(e.id) ? "new" : ""}"><td class="mono" style="color:var(--muted)">${new Date(e.ts * 1000).toLocaleString("fr-FR")}</td>
@@ -236,6 +246,8 @@ async function loadEvents(){
 const COLS = {
   alive: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["last_score","Score","n"],["first_is_sharpe","SR IS","n"],
           ["first_oos_sharpe","SR OOS","n"],["fwd_sharpe","SR fwd","n"],["fwd_bars","Barres fwd","n"],["validated_at","Validé le"]],
+  paper: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["verdict","Verdict paper"],["paper_ret","Rend.","n"],
+          ["sharpe","SR paper","n"],["n_bars","Barres","n"],["max_dd","MaxDD","n"],["position","Position","n"],["opened_at","Ouvert le"]],
   grave: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["cause","Cause"],["lifetime_days","Vie","n"],
           ["first_is_sharpe","SR IS init.","n"],["fwd_sharpe","SR fwd","n"],["died_at","Mort le"]],
   near:  [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["is_sharpe","SR IS","n"],["oos_sharpe","SR OOS","n"],
@@ -243,14 +255,17 @@ const COLS = {
   all:   [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["verdict","Verdict"],["score","Score","n"],["is_sharpe","SR IS","n"],
           ["oos_sharpe","SR OOS","n"],["dsr","DSR","n"],["alpha_t","α t","n"],["n_trades","Trades","n"],["max_dd","MaxDD","n"]],
 };
-const DEFAULT_SORT = {alive: "last_score", grave: "died_at", near: "oos_sharpe", all: "score"};
+const DEFAULT_SORT = {alive: "last_score", paper: "opened_at", grave: "died_at", near: "oos_sharpe", all: "score"};
+const PAPER_CLOSE = {edge_dead: "clos : edge mort", max_dd: "coupé : drawdown", disabled: "clos"};
 async function loadTable(){
   const cls = $("#fclass").value;
   let data;
   if (tab === "alive") data = await j("/api/registry?status=alive");
   else if (tab === "grave") data = await j("/api/graveyard");
+  else if (tab === "paper") data = (await j("/api/paper")).map(b => ({...b, _book: b.id, id: undefined, paper_ret: b.equity - 1,
+    verdict: b.status === "open" ? b.verdict : "closed", close_label: PAPER_CLOSE[b.close_reason] || b.close_reason}));
   else data = await j("/api/edges?" + new URLSearchParams({verdict: tab === "near" ? "rejected_oos" : "", asset_class: cls, limit: 500}));
-  if (cls && (tab === "alive" || tab === "grave")) data = data.filter(r => r.asset_class === cls);
+  if (cls && (tab === "alive" || tab === "grave" || tab === "paper")) data = data.filter(r => r.asset_class === cls);
   const key = tab, ids = new Set(data.map(r => r.hyp_id || r.id));
   const fresh = firstLoad[key] ? new Set([...ids].filter(i => !seen[key].has(i))) : new Set();
   seen[key] = ids; firstLoad[key] = true;
@@ -262,7 +277,11 @@ function cell(k, r){
     case "symbol": return `<b>${esc(r.symbol || r.asset_key)}</b> <span class="tag">${esc(r.timeframe || "")}</span> <span class="tag">${esc(r.asset_class || "")}</span>`;
     case "family": return `<span class="v-${esc(r.verdict || r.status || "")}">${esc(r.family)}</span>`;
     case null: return `<span class="mono">${esc(params(r.params))}${r.leader_key ? " ← " + esc(r.leader_key.split(":")[1]) : ""}</span>`;
-    case "verdict": return `<span class="v-${esc(r.verdict)}">${esc(r.verdict)}</span>`;
+    case "verdict": return `<span class="v-${esc(r.verdict)}">${esc(r.close_label || r.verdict)}</span>`;
+    case "paper_ret": return `<span class="${sgn(r[k])}">${pct(r[k])}</span>`;
+    case "n_bars": return int(r[k]);
+    case "position": return `<span class="mono">${r[k] >= 0 ? "+" : ""}${f2(r[k])}</span>`;
+    case "opened_at": return `<span class="mono">${date(r[k])}</span>`;
     case "cause": return `<span class="cause" title="${esc((r.failed_checks || []).join(", "))}">${esc(CAUSES[r.cause] || r.cause)}</span>`;
     case "lifetime_days": return r.lifetime_days < 1 ? (r.lifetime_days * 24).toFixed(1) + " h" : r.lifetime_days.toFixed(1) + " j";
     case "validated_at": case "died_at": return `<span class="mono">${date(r[k])}</span>`;
@@ -279,7 +298,8 @@ function renderTable(){
   const sorted = [...rows].sort((a, b) => { const x = a[k], y = b[k];
     if (x == null) return 1; if (y == null) return -1; return (x > y ? 1 : x < y ? -1 : 0) * sortDir; });
   const empty = {alive: "Aucun edge vivant pour l'instant — la recherche continue.", grave: "Cimetière vide : aucun edge validé n'est encore mort.",
-                 near: "Aucun quasi-edge.", all: "Aucun résultat."}[tab];
+                 near: "Aucun quasi-edge.", all: "Aucun résultat.",
+                 paper: "Aucun portefeuille paper : il s'en ouvre un pour chaque edge validé vivant."}[tab];
   $("#main tbody").innerHTML = sorted.length ? sorted.map(r => `<tr data-id="${esc(r._id)}" class="${r._id === selected ? "sel" : ""} ${r._new ? "new" : ""}">
     ${cols.map(([key, , c]) => `<td class="${c || ""}">${cell(key, r)}</td>`).join("")}</tr>`).join("")
     : `<tr><td colspan="${cols.length}" class="empty">${empty}</td></tr>`;
@@ -344,6 +364,12 @@ async function openDetail(id){
     ["Trades IS / OOS", `${int(is.n_trades)} / ${int(oos.n_trades)}`], ["Exposition", pct(is.exposure)], ["Hit rate", pct(is.hit_rate)],
     ["Profit factor", f2(is.profit_factor)], ["Données jusqu'au", esc((r.data_end || "").slice(0, 10))],
     ["Figé (forward) au", esc(((reg && reg.frozen_end) || r.frozen_end || "—").slice(0, 10))],
+    ...(d.paper ? [
+      ["Paper trading", `<span class="v-${esc(d.paper.status === "open" ? d.paper.verdict : "closed")}">${esc(d.paper.status === "open" ? d.paper.verdict : (PAPER_CLOSE[d.paper.close_reason] || d.paper.close_reason))}</span> · depuis ${date(d.paper.opened_at)}`],
+      ["Paper rend. / SR", `<span class="${sgn(d.paper.equity - 1)}">${pct(d.paper.equity - 1)}</span> / ${f2(d.paper.sharpe)}`],
+      ["Paper barres / trades", `${int(d.paper.n_bars)} / ${int(d.paper.n_trades)}`],
+      ["Paper MaxDD / position", `${pct(d.paper.max_dd)} / ${f2(d.paper.position)}`],
+    ] : [["Paper trading", reg && reg.status === "alive" ? "ouverture au prochain cycle" : "—"]]),
   ];
   $("#dmetrics").innerHTML = rows.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
   drawChart(d.curve);
@@ -374,7 +400,8 @@ $("#tabs").addEventListener("click", e => { const b = e.target.closest(".tab"); 
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t === b)); tab = b.dataset.t; sortK = null; sortDir = -1; loadTable(); });
 $("#main thead").addEventListener("click", e => { const k = e.target.dataset.k; if (!k) return;
   const cur = sortK || DEFAULT_SORT[tab]; sortDir = cur === k ? -sortDir : -1; sortK = k; renderTable(); });
-$("#main tbody").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if (tr) openDetail(tr.dataset.id); });
+$("#main tbody").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if (!tr) return;
+  const r = rows.find(x => String(x._id) === tr.dataset.id); openDetail(r && r._book ? r.hyp_id : tr.dataset.id); });
 $("#fclass").addEventListener("change", loadTable);
 $("#range").addEventListener("change", loadActivity);
 

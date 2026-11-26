@@ -12,6 +12,11 @@ import yaml
 
 DEFAULT_CONFIG_PATH = Path(__file__).with_name("default_config.yaml")
 VALID_TIMEFRAMES = {"1h", "4h", "1d"}
+VALID_ROLES = {"trade", "signal"}
+VALID_KINDS = {"price", "series"}
+# Types de source qui produisent des séries de valeurs (taux, spreads, positionnement…),
+# pas des prix : valeurs possiblement négatives, jamais tradées directement.
+SERIES_SOURCE_TYPES = {"fred", "cftc_cot", "funding", "derived"}
 
 
 class ConfigError(ValueError):
@@ -25,6 +30,25 @@ class AssetSpec:
     timeframe: str
     asset_class: str
     group: str = ""
+    # "trade" : cible d'hypothèses ; "signal" : collecté mais seulement utilisé comme
+    # source d'information (leader / feature), jamais tradé (ex. ^VIX, spreads FRED).
+    role: str = "trade"
+    # "price" : prix positifs (nettoyage des pics, rendements) ; "series" : valeurs brutes.
+    kind: str = "price"
+    # Pour un actif "signal" : restreint les cibles qui peuvent l'utiliser comme feature
+    # (classe d'actif, groupe, symbole ou clé). Vide = toutes les cibles.
+    targets: tuple[str, ...] = ()
+
+    @property
+    def tradable(self) -> bool:
+        return self.role == "trade"
+
+    def can_inform(self, target: dict) -> bool:
+        """Vrai si cette série peut servir de feature pour l'actif cible (ligne `assets`)."""
+        if not self.targets:
+            return True
+        tags = {target.get("asset_class"), target.get("grp"), target.get("symbol"), target.get("key")}
+        return any(t in tags for t in self.targets)
 
     @property
     def key(self) -> str:
@@ -41,6 +65,20 @@ class Thresholds:
     min_consistency: float = 0.6
     min_alpha_t: float = 2.0
     decay_min_bars: int = 60
+    # Taux de fausses découvertes visé entre « cellules » (actif × famille), Benjamini-Hochberg
+    # sur les p-values déjà déflatées (DSR) : contrôle le multiple testing GLOBAL.
+    fdr_q: float = 0.10
+
+
+@dataclass
+class PaperSettings:
+    """Paper trading des edges validés : chaque edge vivant reçoit un portefeuille fictif
+    qui avance barre par barre à partir de sa validation (décisions figées, jamais recalculées)."""
+    enabled: bool = True
+    min_bars: int = 40              # barres paper avant de rendre un verdict
+    pass_sharpe: float = 0.5        # Sharpe paper annualisé >= -> 'passing'
+    fail_sharpe: float = 0.0        # Sharpe paper annualisé <  -> 'failing'
+    kill_drawdown: float = 0.30     # drawdown paper qui coupe le portefeuille (stop-loss)
 
 
 @dataclass
@@ -65,10 +103,28 @@ class Settings:
     retry_base_delay: float = 2.0
     max_backoff_hours: float = 6
     costs_bps: dict[str, float] = field(default_factory=lambda: {"default": 5})
+    slippage_bps: float = 1.0            # ajouté aux coûts de chaque classe (aller simple)
+    short_cost_annual_bps: dict[str, float] = field(default_factory=lambda: {"default": 50})
+    execution: str = "next_open"         # next_open (réaliste) | close (exécution au close du signal)
+    workers: int = 0                     # 0 = auto (cœurs - 1, max 8) ; 1 = évaluation dans le process
+    dataset_cache_size: int = 0          # 0 = auto (taille de l'univers + marge)
     thresholds: Thresholds = field(default_factory=Thresholds)
+    paper: PaperSettings = field(default_factory=PaperSettings)
 
     def cost_for(self, asset_class: str) -> float:
-        return float(self.costs_bps.get(asset_class, self.costs_bps.get("default", 5.0)))
+        """Coût aller simple en bps de notionnel : commission/spread de la classe + slippage."""
+        base = float(self.costs_bps.get(asset_class, self.costs_bps.get("default", 5.0)))
+        return base + float(self.slippage_bps)
+
+    def short_cost_for(self, asset_class: str) -> float:
+        """Coût annuel (bps) d'une position courte : emprunt de titres, funding des perps…"""
+        d = self.short_cost_annual_bps
+        return float(d.get(asset_class, d.get("default", 0.0)))
+
+    def n_workers(self) -> int:
+        if self.workers > 0:
+            return self.workers
+        return max(1, min(8, (os.cpu_count() or 2) - 1))
 
 
 @dataclass
@@ -79,6 +135,10 @@ class Config:
 
     def asset(self, key: str) -> AssetSpec | None:
         return next((a for a in self.assets if a.key == key), None)
+
+    @property
+    def tradable_assets(self) -> list[AssetSpec]:
+        return [a for a in self.assets if a.tradable]
 
 
 def deep_merge(base: dict, override: dict) -> dict:
@@ -101,37 +161,77 @@ def _build_settings(raw: dict) -> Settings:
     th_known = {f.name for f in fields(Thresholds)}
     if set(th_raw) - th_known:
         raise ConfigError(f"Seuils inconnus: {sorted(set(th_raw) - th_known)}")
+    paper_raw = raw.pop("paper", {}) or {}
+    paper_known = {f.name for f in fields(PaperSettings)}
+    if set(paper_raw) - paper_known:
+        raise ConfigError(f"Paramètres paper inconnus: {sorted(set(paper_raw) - paper_known)}")
     env_dir = os.environ.get("EDGERUNNER_DATA_DIR")
     data_dir = Path(os.path.expanduser(env_dir or raw.pop("data_dir", "~/.edgerunner")))
     raw.pop("data_dir", None)
-    s = Settings(data_dir=data_dir, thresholds=Thresholds(**th_raw), **raw)
+    s = Settings(data_dir=data_dir, thresholds=Thresholds(**th_raw), paper=PaperSettings(**paper_raw), **raw)
     if not 0.05 <= s.oos_fraction <= 0.6:
         raise ConfigError("oos_fraction doit être entre 0.05 et 0.6")
     if s.min_bars < 100:
         raise ConfigError("min_bars doit être >= 100")
+    if s.paper.min_bars < 2 or not 0 < s.paper.kill_drawdown <= 1:
+        raise ConfigError("paper.min_bars doit être >= 2 et paper.kill_drawdown dans ]0, 1]")
     if s.claim_chunk < 1 or s.eval_batch < 1:
         raise ConfigError("claim_chunk et eval_batch doivent être >= 1")
+    if s.execution not in ("next_open", "close"):
+        raise ConfigError("execution doit valoir 'next_open' ou 'close'")
+    if s.workers < 0 or s.dataset_cache_size < 0:
+        raise ConfigError("workers et dataset_cache_size doivent être >= 0")
+    if not 0 < s.thresholds.fdr_q < 1:
+        raise ConfigError("thresholds.fdr_q doit être dans ]0, 1[")
     return s
 
 
-def _build_universe(raw: list) -> list[AssetSpec]:
+def _as_targets(v: Any) -> tuple[str, ...]:
+    if v is None:
+        return ()
+    if isinstance(v, str):
+        return (v,)
+    return tuple(str(x) for x in v)
+
+
+def _build_universe(raw: list, source_types: dict[str, str] | None = None) -> list[AssetSpec]:
+    source_types = source_types or {}
     assets: list[AssetSpec] = []
     seen: set[str] = set()
     for grp in raw or []:
         for key in ("source", "asset_class", "symbols"):
             if key not in grp:
                 raise ConfigError(f"Groupe d'univers sans '{key}': {grp}")
+        role = grp.get("role", "trade")
+        if role not in VALID_ROLES:
+            raise ConfigError(f"role invalide {role!r} (valides: {sorted(VALID_ROLES)})")
+        default_kind = "series" if source_types.get(grp["source"], grp["source"]) in SERIES_SOURCE_TYPES else "price"
+        kind = grp.get("kind", default_kind)
+        if kind not in VALID_KINDS:
+            raise ConfigError(f"kind invalide {kind!r} (valides: {sorted(VALID_KINDS)})")
+        if kind == "series" and role == "trade":
+            raise ConfigError(f"Une série (kind=series) ne peut pas être tradée : groupe {grp.get('group')}")
         tfs = grp.get("timeframes") or [grp.get("timeframe", "1d")]
         for tf in tfs:
             if tf not in VALID_TIMEFRAMES:
                 raise ConfigError(f"Timeframe invalide {tf!r} (valides: {sorted(VALID_TIMEFRAMES)})")
-            for sym in grp["symbols"]:
+            for entry in grp["symbols"]:
+                # un symbole peut être une chaîne ou {symbol: ..., targets: [...]}
+                if isinstance(entry, dict):
+                    if "symbol" not in entry:
+                        raise ConfigError(f"Entrée de symbole sans 'symbol': {entry}")
+                    sym, targets = entry["symbol"], entry.get("targets", grp.get("targets"))
+                else:
+                    sym, targets = entry, grp.get("targets")
                 spec = AssetSpec(
                     symbol=str(sym),
                     source=grp["source"],
                     timeframe=tf,
                     asset_class=grp["asset_class"],
                     group=grp.get("group", grp["asset_class"]),
+                    role=role,
+                    kind=kind,
+                    targets=_as_targets(targets),
                 )
                 if spec.key not in seen:
                     seen.add(spec.key)
@@ -157,5 +257,6 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
             raw["universe"] = universe
     settings = _build_settings(raw.get("settings", {}))
     sources = {k: v for k, v in (raw.get("sources") or {}).items() if (v or {}).get("enabled", True)}
-    assets = [a for a in _build_universe(raw.get("universe", [])) if a.source in sources]
+    source_types = {k: (v or {}).get("type", k) for k, v in (raw.get("sources") or {}).items()}
+    assets = [a for a in _build_universe(raw.get("universe", []), source_types) if a.source in sources]
     return Config(settings=settings, sources=sources, assets=assets)

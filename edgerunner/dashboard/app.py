@@ -11,9 +11,9 @@ import pandas as pd
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 
-from ..backtest import run_backtest
+from ..config import Settings
+from ..engine import backtest_hypothesis
 from ..processing import DatasetCache
-from ..signals import generate_signal
 from ..storage import Store, _clean_json
 
 STATIC = Path(__file__).with_name("static")
@@ -27,8 +27,13 @@ def _downsample(s: pd.Series, n: int = MAX_POINTS) -> pd.Series:
     return s.iloc[idx]
 
 
-def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI:
+def create_app(data_dir: str | Path, cost_lookup: dict | None = None, settings: Settings | None = None) -> FastAPI:
+    """`settings` : mêmes conventions d'exécution/coûts que le pipeline pour les courbes.
+    `cost_lookup` (compat) : coûts par classe si `settings` n'est pas fourni."""
     data_dir = Path(data_dir)
+    if settings is None:
+        settings = Settings(data_dir=data_dir, costs_bps=dict(cost_lookup or {"default": 0.0}),
+                            slippage_bps=0.0, short_cost_annual_bps={"default": 0.0})
     app = FastAPI(title="EdgeRunner", docs_url="/api/docs")
     local = threading.local()  # une connexion SQLite par thread du serveur
 
@@ -59,6 +64,7 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI
             "hypotheses": st.hypothesis_counts(),
             "verdicts": st.verdict_counts(),
             "registry": st.registry_counts(),
+            "paper": st.paper_counts(),
             "throughput_per_min": recent / 10.0,
             "assets": {
                 "total": len(assets),
@@ -104,9 +110,7 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI
                 lds = cache.get(hyp["leader_key"])
                 leader = lds.df if lds is not None else None
             asset = st.get_asset(hyp["asset_key"]) or {}
-            cost = (cost_lookup or {}).get(asset.get("asset_class"), 0.0)
-            sig = generate_signal(hyp["family"], ds.df, hyp["params"], leader=leader)
-            bt = run_backtest(ds.close, sig, cost)
+            bt = backtest_hypothesis(hyp, ds, leader, settings, asset.get("asset_class") or "default")
             eq = _downsample(bt.equity)
             bh = (1 + bt.asset_returns).cumprod().reindex(eq.index)
             curve = {
@@ -119,8 +123,16 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI
         deaths = [g for g in st._rows("SELECT * FROM graveyard WHERE hyp_id=? ORDER BY died_at", (hyp_id,))]
         for g in deaths:
             g.pop("final_metrics", None)
+        books = st.paper_books(hyp_id=hyp_id)
+        paper = None
+        if books:
+            b = books[0]  # le plus récent (ouvert en priorité)
+            marks = st.paper_marks(b["id"])
+            eq = _downsample(pd.Series([m["equity"] for m in marks], index=[m["bar_ts"] for m in marks]))
+            paper = {**b, "curve": {"t": list(eq.index), "equity": eq.round(5).tolist()}}
         return _clean_json({"hypothesis": hyp, "result": res, "curve": curve,
-                            "registry": st.get_registry_entry(hyp_id), "deaths": deaths})
+                            "registry": st.get_registry_entry(hyp_id), "deaths": deaths,
+                            "paper": paper, "paper_books": len(books)})
 
     @app.get("/api/registry")
     def registry(status: str | None = Query(None), limit: int = Query(500, ge=1, le=5000)):
@@ -129,6 +141,10 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI
     @app.get("/api/graveyard")
     def graveyard(limit: int = Query(500, ge=1, le=5000)):
         return _clean_json(store().graveyard(limit=limit))
+
+    @app.get("/api/paper")
+    def paper(status: str | None = Query(None), limit: int = Query(500, ge=1, le=5000)):
+        return _clean_json(store().paper_books(status=status or None, limit=limit))
 
     @app.get("/api/activity")
     def activity(hours: float = Query(6, gt=0, le=24 * 14), bucket: int = Query(300, ge=60, le=86400)):

@@ -1,9 +1,19 @@
 """Stage 1 — Market data collector.
 
-Sources :
+Sources de prix :
 - YahooSource  : actions, ETF, indices, FX, futures (yfinance)
 - CcxtSource   : crypto (exchange public, sans clé API)
 - SyntheticSource : données déterministes pour les tests (edges plantés)
+
+Sources de séries (« signal seulement », jamais tradées) — gratuites, sans clé :
+- FredSource      : macro / taux / spreads (fred.stlouisfed.org, CSV public)
+- CftcCotSource   : positionnement Commitments of Traders (API Socrata de la CFTC)
+- FundingSource   : funding rate des perpétuels crypto (Binance USDⓈ-M via ccxt)
+- DerivedSource   : ratio / écart de deux séries déjà collectées (ex. VIX / VIX3M)
+
+Règle anti look-ahead des séries : chaque valeur est horodatée à l'instant où elle
+devient PUBLIQUE (pas à sa date d'observation). L'alignement sur la cible
+(`signals.align_leader`) n'utilise ensuite que des valeurs strictement antérieures.
 
 La collecte est incrémentale (on ne retélécharge que depuis la dernière barre
 moins un petit recouvrement), avec retry + backoff exponentiel persistant par
@@ -12,13 +22,18 @@ actif : un actif en échec n'empêche jamais les autres d'avancer.
 
 from __future__ import annotations
 
+import io
+import json
 import logging
 import time
+import urllib.parse
+import urllib.request
 import zlib
 from typing import Callable, Protocol
 
 import numpy as np
 import pandas as pd
+from pandas.tseries.offsets import BDay
 
 from .config import AssetSpec, Settings
 from .processing import quality_report
@@ -72,6 +87,43 @@ def merge_bars(old: pd.DataFrame | None, new: pd.DataFrame) -> pd.DataFrame:
     merged = pd.concat([old, new])
     merged = merged[~merged.index.duplicated(keep="last")].sort_index()
     return merged
+
+
+def series_frame(values: pd.Series) -> pd.DataFrame:
+    """Série de valeurs -> format OHLCV canonique (open=high=low=close=valeur, volume=0).
+    Permet de réutiliser tel quel le stockage, la collecte incrémentale et le cache."""
+    if values is None or len(values) == 0:
+        return empty_ohlcv()
+    v = pd.to_numeric(pd.Series(values), errors="coerce").astype(float).dropna()
+    df = pd.DataFrame({"open": v, "high": v, "low": v, "close": v, "volume": 0.0}, index=v.index)
+    return normalize_ohlcv(df)
+
+
+USER_AGENT = "edgerunner/0.1 (research pipeline)"
+
+
+def http_get(url: str, timeout: float = 30.0) -> str:
+    # sans en-tête Accept, fred.stlouisfed.org laisse la connexion pendre indéfiniment
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (URL https fixe)
+        return resp.read().decode("utf-8")
+
+
+def _utc(ts) -> pd.Timestamp:
+    ts = pd.Timestamp(ts)
+    return ts.tz_localize("UTC") if ts.tzinfo is None else ts.tz_convert("UTC")
+
+
+def _finish(s: pd.Series, start: pd.Timestamp | None, history_start: str, what: str) -> pd.DataFrame:
+    s = s[~s.index.duplicated(keep="last")].sort_index().dropna()
+    s = s[s.index >= _utc(history_start)]
+    if start is not None:
+        s = s[s.index >= _utc(start)]
+    if len(s) == 0:
+        if start is None:
+            raise NoDataError(f"{what}: aucune donnée")
+        return empty_ohlcv()
+    return series_frame(s)
 
 
 # --------------------------------------------------------------------- sources
@@ -207,10 +259,220 @@ class SyntheticSource:
         return normalize_ohlcv(df)
 
 
+class FredSource:
+    """Séries FRED via le CSV public (sans clé API). Symbole = identifiant FRED (ex. T10Y2Y).
+
+    Une observation datée d est publiée au plus tôt le jour ouvré suivant : elle est
+    horodatée d + `publication_lag_bdays` jours ouvrés (00:00 UTC), donc utilisée par
+    une cible au plus tôt sur la barre d'après. Seules les séries QUOTIDIENNES de
+    marché conviennent (les séries mensuelles ont des délais de publication longs
+    et sont révisées)."""
+
+    name = "fred"
+    URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={id}"
+
+    def __init__(self, history_start: str = "2010-01-01", min_interval: float = 1.0,
+                 publication_lag_bdays: int = 1, timeout: float = 30.0, getter=None, **_):
+        self.history_start = history_start
+        self.min_interval = float(min_interval)
+        self.lag = int(publication_lag_bdays)
+        self.timeout = timeout
+        self.get = getter or (lambda url: http_get(url, self.timeout))
+
+    def fetch(self, symbol: str, timeframe: str, start: pd.Timestamp | None) -> pd.DataFrame:
+        if timeframe != "1d":
+            raise ValueError("FRED : seul le timeframe 1d est supporté")
+        text = self.get(self.URL.format(id=urllib.parse.quote(symbol)))
+        df = pd.read_csv(io.StringIO(text))
+        if symbol not in df.columns or len(df.columns) < 2:
+            raise NoDataError(f"FRED: série {symbol} introuvable")
+        obs = pd.DatetimeIndex(pd.to_datetime(df[df.columns[0]]))
+        avail = (obs + BDay(self.lag)).tz_localize("UTC")
+        values = pd.to_numeric(df[symbol], errors="coerce")  # FRED code les manquants par "."
+        return _finish(pd.Series(values.to_numpy(), index=avail), start, self.history_start, f"FRED {symbol}")
+
+
+class CftcCotSource:
+    """Positionnement Commitments of Traders (rapport Legacy, futures seuls).
+
+    Symbole = code de marché CFTC (ex. 088691 = or COMEX). Valeur = position nette des
+    non-commerciaux (spéculateurs) en % de l'open interest.
+    Le rapport porte sur le mardi et sort le vendredi 15:30 ET : il est horodaté
+    mardi + `release_lag_days` (4 -> samedi 00:00 UTC), puis repoussé au samedi suivant si
+    le rapport n'est pas daté d'un mardi (semaines fériées), donc utilisé au plus tôt sur la
+    barre du lundi suivant. Limite connue : pendant les shutdowns de l'administration US
+    (2013, 2018-19, 2025) les rapports sont sortis avec plusieurs semaines de retard, et
+    l'API ne fournit pas la date de publication réelle."""
+
+    name = "cftc_cot"
+    BASE = "https://publicreporting.cftc.gov/resource/{dataset}.json"
+
+    def __init__(self, history_start: str = "2010-01-01", min_interval: float = 1.0,
+                 dataset: str = "6dca-aqww", release_lag_days: int = 4, timeout: float = 60.0,
+                 getter=None, **_):
+        self.history_start = history_start
+        self.min_interval = float(min_interval)
+        self.dataset = dataset
+        self.release_lag = pd.Timedelta(days=int(release_lag_days))
+        self.timeout = timeout
+        self.get = getter or (lambda url: http_get(url, self.timeout))
+
+    def fetch(self, symbol: str, timeframe: str, start: pd.Timestamp | None) -> pd.DataFrame:
+        if timeframe != "1d":
+            raise ValueError("COT : seul le timeframe 1d est supporté")
+        # une semaine de marge pour récupérer une éventuelle révision
+        if start is not None:
+            since = _utc(start) - self.release_lag - pd.Timedelta(days=7)
+        else:
+            since = _utc(self.history_start) - pd.Timedelta(days=14)
+        code = symbol.replace("'", "")
+        params = {
+            "$select": "report_date_as_yyyy_mm_dd,open_interest_all,"
+                       "noncomm_positions_long_all,noncomm_positions_short_all",
+            "$where": f"cftc_contract_market_code='{code}' AND "
+                      f"report_date_as_yyyy_mm_dd >= '{since.strftime('%Y-%m-%dT00:00:00')}'",
+            "$order": "report_date_as_yyyy_mm_dd",
+            "$limit": "50000",
+        }
+        url = self.BASE.format(dataset=self.dataset) + "?" + urllib.parse.urlencode(params)
+        rows = json.loads(self.get(url))
+        if not rows:
+            if start is None:
+                raise NoDataError(f"CFTC: aucun rapport pour le marché {symbol}")
+            return empty_ohlcv()
+        df = pd.DataFrame(rows)
+        oi = pd.to_numeric(df["open_interest_all"], errors="coerce")
+        net = (pd.to_numeric(df["noncomm_positions_long_all"], errors="coerce")
+               - pd.to_numeric(df["noncomm_positions_short_all"], errors="coerce"))
+        value = (100.0 * net / oi.where(oi > 0)).to_numpy()
+        report = pd.DatetimeIndex(pd.to_datetime(df["report_date_as_yyyy_mm_dd"])).normalize()
+        avail = report + self.release_lag
+        # semaines fériées : rapport daté lundi / mercredi / vendredi et publication décalée ->
+        # on repousse toujours au samedi suivant (jamais plus tôt que la règle du mardi)
+        avail = avail + pd.to_timedelta((5 - avail.weekday) % 7, unit="D")
+        return _finish(pd.Series(value, index=avail.tz_localize("UTC")), start, self.history_start,
+                       f"COT {symbol}")
+
+
+class FundingSource:
+    """Funding rate des perpétuels USDⓈ-M (Binance via ccxt, public).
+
+    Symbole = paire spot (BTC/USDT) ou perpétuel ccxt (BTC/USDT:USDT). Valeur = somme des
+    funding de la journée UTC, en points de base. Un funding est connu à son heure de
+    règlement : la journée (D-1 00:00, D 00:00] est horodatée D 00:00 UTC, et une
+    journée pas encore terminée est exclue."""
+
+    name = "funding"
+
+    def __init__(self, exchange: str = "binanceusdm", history_start: str = "2019-09-01",
+                 min_interval: float = 0.3, page_limit: int = 1000, max_pages: int = 200,
+                 client=None, clock: Callable[[], float] = time.time, **_):
+        self.exchange = exchange
+        self.history_start = history_start
+        self.min_interval = float(min_interval)
+        self.page_limit = page_limit
+        self.max_pages = max_pages
+        self._client = client
+        self.clock = clock
+
+    @property
+    def client(self):
+        if self._client is None:
+            import ccxt
+
+            self._client = getattr(ccxt, self.exchange)({"enableRateLimit": True})
+        return self._client
+
+    @staticmethod
+    def perp_symbol(symbol: str) -> str:
+        if ":" in symbol:
+            return symbol
+        return f"{symbol}:{symbol.split('/')[-1]}"
+
+    def fetch(self, symbol: str, timeframe: str, start: pd.Timestamp | None) -> pd.DataFrame:
+        if timeframe != "1d":
+            raise ValueError("Funding : seul le timeframe 1d est supporté")
+        # la journée étiquetée `start` commence 24 h plus tôt
+        first = (_utc(start) - pd.Timedelta(days=1)) if start is not None else _utc(self.history_start)
+        since = int(first.timestamp() * 1000) + 1
+        perp = self.perp_symbol(symbol)
+        rows: list[tuple[int, float]] = []
+        for _ in range(self.max_pages):
+            batch = self.client.fetch_funding_rate_history(perp, since=since, limit=self.page_limit)
+            if not batch:
+                break
+            rows.extend((int(b["timestamp"]), float(b["fundingRate"])) for b in batch
+                        if b.get("timestamp") is not None and b.get("fundingRate") is not None)
+            last = int(batch[-1]["timestamp"])
+            if last < since or len(batch) < self.page_limit:
+                break
+            since = last + 1
+        if not rows:
+            if start is None:
+                raise NoDataError(f"Funding: aucune donnée pour {perp}")
+            return empty_ohlcv()
+        ts = pd.to_datetime([r[0] for r in rows], unit="ms", utc=True).round("min")
+        rates = pd.Series([r[1] for r in rows], index=ts)
+        rates = rates[~rates.index.duplicated(keep="last")]
+        daily = rates.groupby(rates.index.ceil("D")).sum() * 1e4  # (D-1, D] -> D, en bps
+        now = pd.Timestamp(self.clock(), unit="s", tz="UTC")
+        daily = daily[daily.index <= now]  # journée en cours : pas encore connue
+        return _finish(daily, start, self.history_start, f"Funding {perp}")
+
+
+class DerivedSource:
+    """Combinaison de deux séries déjà collectées : "a / b" ou "a - b", où a et b sont des
+    clés complètes (source:symbole:tf) ou des symboles nus de `default_source`.
+
+    Ex. "^VIX / ^VIX3M" = pente de la structure par terme de la
+    volatilité. Les entrées doivent figurer AVANT dans l'univers (collectées plus tôt
+    dans le même cycle). Seules les dates communes aux deux séries sont gardées :
+    aucune valeur n'est propagée vers l'avant."""
+
+    name = "derived"
+    needs_store = True
+    OPS = {"/": lambda a, b: a / b.where(b != 0), "-": lambda a, b: a - b}
+
+    def __init__(self, history_start: str = "2010-01-01", min_interval: float = 0.0,
+                 store: Store | None = None, default_source: str = "yahoo", **_):
+        self.history_start = history_start
+        self.min_interval = float(min_interval)
+        self.store = store
+        self.default_source = default_source
+
+    def resolve(self, part: str, timeframe: str) -> str:
+        """Un symbole nu (« ^VIX ») désigne la clé `default_source:^VIX:timeframe`."""
+        return part if part.count(":") >= 2 else f"{self.default_source}:{part}:{timeframe}"
+
+    @classmethod
+    def parse(cls, symbol: str) -> tuple[str, str, str]:
+        for op in cls.OPS:
+            parts = symbol.split(f" {op} ")
+            if len(parts) == 2:
+                return parts[0].strip(), op, parts[1].strip()
+        raise ValueError(f"Expression dérivée invalide {symbol!r} (attendu 'a / b' ou 'a - b')")
+
+    def fetch(self, symbol: str, timeframe: str, start: pd.Timestamp | None) -> pd.DataFrame:
+        if self.store is None:
+            raise RuntimeError("DerivedSource sans store")
+        a_part, op, b_part = self.parse(symbol)
+        a_key, b_key = self.resolve(a_part, timeframe), self.resolve(b_part, timeframe)
+        a, b = self.store.read_bars(a_key), self.store.read_bars(b_key)
+        if a is None or b is None or len(a) == 0 or len(b) == 0:
+            raise RuntimeError(f"Entrées pas encore collectées pour {symbol}")
+        both = pd.concat({"a": a["close"], "b": b["close"]}, axis=1, join="inner").dropna()
+        value = self.OPS[op](both["a"], both["b"])
+        return _finish(value, start, self.history_start, f"Dérivé {symbol}")
+
+
 SOURCE_REGISTRY: dict[str, type] = {
     "yahoo": YahooSource,
     "ccxt": CcxtSource,
     "synthetic": SyntheticSource,
+    "fred": FredSource,
+    "cftc_cot": CftcCotSource,
+    "funding": FundingSource,
+    "derived": DerivedSource,
 }
 
 
@@ -237,6 +499,9 @@ class Collector:
         self.sleep = sleep
         self._last_call: dict[str, float] = {}
         self._registered: set[str] = set()
+        for src in sources.values():  # sources dérivées : lisent les séries déjà stockées
+            if getattr(src, "needs_store", False) and getattr(src, "store", None) is None:
+                src.store = store
 
     def is_due(self, row: dict, now: float) -> bool:
         if (row.get("next_retry") or 0) > now:

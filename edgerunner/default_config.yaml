@@ -18,6 +18,8 @@ settings:
   max_pending: 2000               # backpressure : on ne génère plus au-delà
   eval_batch: 1000                # hypothèses évaluées max par cycle
   claim_chunk: 25                 # taille des lots réservés (petit = arrêt rapide)
+  workers: 0                      # process d'évaluation : 0 = auto (cœurs - 1, max 8), 1 = séquentiel
+  dataset_cache_size: 0           # datasets gardés en mémoire : 0 = auto (tout l'univers)
   exploration: 0.35               # part d'exploration uniforme entre familles de signaux
 
   # Évaluation
@@ -33,19 +35,42 @@ settings:
   retry_base_delay: 2.0
   max_backoff_hours: 6
 
-  # Coûts aller simple (bps de notionnel par unité de turnover)
+  # Exécution : le signal est calculé à la clôture de t ;
+  #   next_open = exécuté à l'ouverture de t+1 (réaliste : le gap de nuit reste à l'ancienne position)
+  #   close     = exécuté au cours de clôture qui a servi au calcul (optimiste)
+  # Les familles purement calendaires (jour de semaine, tournant du mois) sont toujours
+  # exécutées au close : leur signal est connu à l'avance (ordre MOC possible).
+  execution: next_open
+
+  # Coûts aller simple (bps de notionnel par unité de turnover), + slippage_bps pour toutes les classes
   costs_bps:
     equity: 5
     equity_etf: 2
     sector_etf: 3
     intl_etf: 4
     bond_etf: 2
+    commodity_etf: 4
     commodity_future: 3
     rates_future: 1.5
     fx: 1
     index: 2
     crypto: 10
     default: 5
+  slippage_bps: 1
+
+  # Coût annuel de portage d'une position COURTE (bps/an) : emprunt de titres pour actions/ETF,
+  # funding moyen des perpétuels pour la crypto (le spot ne se vend pas à découvert).
+  # Non modélisé : carry FX (différentiel de taux), roll des futures (les futures sont role: signal).
+  short_cost_annual_bps:
+    equity: 50
+    equity_etf: 30
+    sector_etf: 50
+    intl_etf: 75
+    bond_etf: 50
+    commodity_etf: 100
+    fx: 0
+    crypto: 1000
+    default: 50
 
   thresholds:
     min_is_sharpe: 0.6
@@ -56,6 +81,16 @@ settings:
     min_consistency: 0.6          # part des sous-périodes IS profitables
     min_alpha_t: 2.0              # t-stat de l'alpha vs buy & hold (pas juste du beta)
     decay_min_bars: 60            # barres forward avant de juger une décroissance
+    fdr_q: 0.10                   # FDR global (Benjamini-Hochberg) entre cellules actif × famille
+
+  # Paper trading : chaque edge validé (vivant) est ensuite suivi sur un portefeuille fictif,
+  # barre clôturée par barre clôturée, à partir de sa validation.
+  paper:
+    enabled: true
+    min_bars: 40                  # barres paper avant verdict (warming -> passing/failing/inconclusive)
+    pass_sharpe: 0.5              # Sharpe paper annualisé pour 'passing'
+    fail_sharpe: 0.0              # en dessous : 'failing'
+    kill_drawdown: 0.30           # drawdown paper qui coupe le portefeuille
 
 sources:
   yahoo:
@@ -66,6 +101,25 @@ sources:
     exchange: binance
     history_start: "2017-08-01"
     min_interval: 0.2
+  # --- séries « signal seulement » (gratuites, sans clé API) ---
+  fred:                           # fred.stlouisfed.org, CSV public
+    enabled: true
+    min_interval: 1.0
+    publication_lag_bdays: 1      # valeur du jour d utilisable au plus tôt à d+1 ouvré
+  cftc_cot:                       # publicreporting.cftc.gov (Socrata), rapport Legacy
+    enabled: true
+    min_interval: 1.0
+    dataset: "6dca-aqww"
+    history_start: "2000-01-01"   # hebdomadaire : on remonte plus loin pour avoir assez de points
+    release_lag_days: 4           # rapport du mardi publié le vendredi -> utilisé dès lundi
+  funding:                        # Binance USDⓈ-M via ccxt
+    enabled: true
+    exchange: binanceusdm
+    history_start: "2019-09-01"
+    min_interval: 0.3
+  derived:                        # ratios / écarts de séries déjà collectées
+    enabled: true
+    default_source: yahoo
 
 universe:
   - group: us_index_etf
@@ -93,14 +147,24 @@ universe:
     asset_class: bond_etf
     timeframes: ["1d"]
     symbols: [TLT, IEF, SHY, LQD, HYG, TIP, EMB, BND]
+  - group: commodity_etf
+    source: yahoo
+    asset_class: commodity_etf
+    timeframes: ["1d"]
+    # exposition matières premières TRADABLE (rendements réels, roll inclus dans le prix de l'ETF)
+    symbols: [GLD, SLV, PPLT, CPER, USO, BNO, UNG, UGA, DBA, CORN, WEAT, SOYB, DBC]
+  # Futures continus Yahoo (=F) : front-month NON ajusté -> sauts artificiels à chaque roll.
+  # Utilisés seulement comme leaders (information), jamais tradés.
   - group: commodities
     source: yahoo
     asset_class: commodity_future
+    role: signal
     timeframes: ["1d"]
     symbols: ["GC=F", "SI=F", "HG=F", "PL=F", "CL=F", "BZ=F", "NG=F", "RB=F", "ZC=F", "ZW=F", "ZS=F", "KC=F", "CC=F", "SB=F", "CT=F", "LE=F"]
   - group: rates
     source: yahoo
     asset_class: rates_future
+    role: signal                  # idem : roll non ajusté ; exposition tradable via TLT/IEF/SHY
     timeframes: ["1d"]
     symbols: ["ZN=F", "ZB=F", "ZF=F"]
   - group: fx
@@ -111,10 +175,90 @@ universe:
   - group: world_index
     source: yahoo
     asset_class: index
+    role: signal                  # un indice n'est pas un instrument : exposition via SPY/QQQ/EWJ/EWG…
     timeframes: ["1d"]
-    symbols: ["^GSPC", "^NDX", "^RUT", "^N225", "^FTSE", "^GDAXI", "^FCHI", "^HSI", "^STOXX50E", "^VIX"]
+    symbols: ["^GSPC", "^NDX", "^RUT", "^N225", "^FTSE", "^GDAXI", "^FCHI", "^HSI", "^STOXX50E"]
   - group: crypto
     source: ccxt
     asset_class: crypto
     timeframes: ["1d", "4h"]
     symbols: [BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT, ADA/USDT, DOGE/USDT, AVAX/USDT, LINK/USDT, DOT/USDT, LTC/USDT, TRX/USDT]
+
+  # ------------------------------------------------------------------------------
+  # Séries « signal seulement » (role: signal) : collectées, jamais tradées.
+  # Elles servent de leaders (lead_lag) et de features (feature_regime / _zscore / _trend).
+  # `targets` restreint les cibles qui peuvent les utiliser (classe, groupe, symbole ou clé).
+  # ------------------------------------------------------------------------------
+  - group: volatility
+    source: yahoo
+    asset_class: vol_index
+    role: signal                  # ^VIX & co. ne sont pas tradables en direct
+    timeframes: ["1d"]
+    symbols: ["^VIX", "^VIX9D", "^VIX3M", "^VIX6M", "^VVIX", "^SKEW", "^MOVE"]
+  - group: vol_term_structure
+    source: derived
+    asset_class: vol_term
+    role: signal
+    timeframes: ["1d"]
+    # > 1 = backwardation (stress), < 1 = contango (calme)
+    symbols: ["^VIX9D / ^VIX", "^VIX / ^VIX3M", "^VIX3M / ^VIX6M"]
+  - group: cross_asset_ratios
+    source: derived
+    asset_class: risk_appetite
+    role: signal
+    timeframes: ["1d"]
+    # crédit vs Treasuries (proxy de spread HY, l'ICE BofA sur FRED n'a que 3 ans),
+    # consommation discrétionnaire vs de base, actions vs obligations longues
+    symbols: ["HYG / IEF", "XLY / XLP", "SPY / TLT"]
+  - group: macro_rates
+    source: fred
+    asset_class: macro
+    role: signal
+    timeframes: ["1d"]
+    # pentes de courbe, spreads de crédit Moody's, taux réel, inflation anticipée, dollar
+    symbols: [T10Y2Y, T10Y3M, DGS2, DGS3MO, BAA10Y, AAA10Y, DFII10, T10YIE, DTWEXBGS]
+  - group: crypto_funding
+    source: funding
+    asset_class: funding
+    role: signal
+    timeframes: ["1d"]
+    targets: [crypto]
+    symbols: [BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT, ADA/USDT, DOGE/USDT, AVAX/USDT, LINK/USDT, DOT/USDT, LTC/USDT, TRX/USDT]
+  - group: cot_positioning
+    source: cftc_cot
+    asset_class: cot
+    role: signal
+    timeframes: ["1d"]
+    # valeur = position nette des spéculateurs en % de l'open interest ; code = marché CFTC
+    symbols:
+      - {symbol: "088691", targets: [GLD, GDX]}          # or
+      - {symbol: "084691", targets: [SLV, GLD]}               # argent
+      - {symbol: "085692", targets: [CPER]}                       # cuivre
+      - {symbol: "076651", targets: [PPLT]}                       # platine
+      - {symbol: "067651", targets: [USO, BNO, UGA, XLE]}  # WTI
+      - {symbol: "023651", targets: [UNG]}                       # gaz naturel
+      - {symbol: "111659", targets: [UGA, USO]}               # essence RBOB
+      - {symbol: "002602", targets: [CORN, DBA]}                       # maïs
+      - {symbol: "001602", targets: [WEAT, DBA]}                       # blé
+      - {symbol: "005602", targets: [SOYB, DBA]}                       # soja
+      - {symbol: "083731", targets: [DBA]}                       # café
+      - {symbol: "073732", targets: [DBA]}                       # cacao
+      - {symbol: "080732", targets: [DBA]}                       # sucre
+      - {symbol: "033661", targets: [DBA]}                       # coton
+      - {symbol: "057642", targets: [DBA]}                       # bétail
+      - {symbol: "13874A", targets: [equity_etf]}          # E-mini S&P 500
+      - {symbol: "209742", targets: [QQQ, SMH, XLK]}        # Nasdaq mini
+      - {symbol: "239742", targets: [IWM]}                  # Russell e-mini
+      - {symbol: "043602", targets: [IEF, TLT]}     # T-Note 10 ans
+      - {symbol: "020601", targets: [TLT]}                  # T-Bond
+      - {symbol: "099741", targets: ["EURUSD=X", "EURJPY=X", "EURGBP=X"]}  # euro
+      - {symbol: "096742", targets: ["GBPUSD=X", "EURGBP=X"]}       # livre
+      - {symbol: "097741", targets: ["USDJPY=X", "EURJPY=X"]}       # yen
+      - {symbol: "232741", targets: ["AUDUSD=X"]}                   # dollar australien
+      - {symbol: "090741", targets: ["USDCAD=X"]}                   # dollar canadien
+      - {symbol: "092741", targets: ["USDCHF=X"]}                   # franc suisse
+      - {symbol: "112741", targets: ["NZDUSD=X"]}                   # dollar néo-zélandais
+      - {symbol: "095741", targets: ["USDMXN=X"]}                   # peso mexicain
+      - {symbol: "122741", targets: ["USDZAR=X"]}                   # rand
+      - {symbol: "1170E1", targets: [equity_etf, sector_etf]}       # futures VIX
+      - {symbol: "133741", targets: [BTC/USDT]}                     # bitcoin CME

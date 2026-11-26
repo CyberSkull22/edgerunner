@@ -5,10 +5,14 @@ Garde-fous statistiques contre les faux positifs :
 2. Deflated Sharpe Ratio (Bailey & López de Prado, 2014) : corrige le Sharpe IS
    pour le nombre d'essais déjà effectués sur l'actif (multiple testing) et la
    non-normalité des rendements.
-3. t-stat de l'alpha vs buy & hold : un edge ne doit pas être juste du beta.
+3. t-stat de l'alpha vs buy & hold (erreurs Newey-West, robustes à l'autocorrélation
+   créée par les positions tenues plusieurs barres) : un edge ne doit pas être juste du beta.
 4. Cohérence sous-périodes : l'edge doit être profitable sur la majorité des
    sous-périodes IS, pas sur un seul épisode.
-5. Forward test : après validation, la fenêtre est figée (`frozen_end`) et les
+5. FDR global (Benjamini-Hochberg) entre cellules actif × famille : le DSR corrige la
+   sélection DANS une cellule, le BH corrige le fait de chercher dans des milliers de cellules
+   (appliqué par le pipeline, cf. `bh_cutoff`).
+6. Forward test : après validation, la fenêtre est figée (`frozen_end`) et les
    données arrivées ensuite constituent un OOS vraiment vierge (détection de décroissance).
 """
 
@@ -111,8 +115,19 @@ def deflated_sharpe(r, n_trials: int, var_trials: float, _moments_cache: tuple |
     return probabilistic_sharpe(sr, len(r), sk, ku, expected_max_sharpe(n_trials, var_trials))
 
 
-def alpha_tstat(strat: np.ndarray, asset: np.ndarray) -> float:
-    """t-stat de l'intercept de strat = a + b * asset (OLS)."""
+def newey_west_lags(n: int, holding: float = 1.0) -> int:
+    """Nombre de retards HAC : règle usuelle 4·(n/100)^(2/9), au moins la durée moyenne de
+    détention (les rendements d'une même position sont corrélés), plafonné à 60."""
+    rule = int(4 * (max(n, 1) / 100.0) ** (2.0 / 9.0))
+    return int(max(1, min(60, max(rule, math.ceil(holding)))))
+
+
+def alpha_tstat(strat: np.ndarray, asset: np.ndarray, lags: int | None = None) -> float:
+    """t-stat de l'intercept de strat = a + b * asset (OLS), erreur standard Newey-West.
+
+    Avec ``lags=0`` on retrouve l'OLS classique. Les stratégies qui tiennent une position
+    plusieurs barres ont des résidus autocorrélés : l'OLS sous-estime alors l'erreur
+    standard et gonfle le t-stat."""
     y = np.asarray(strat, float)
     x = np.asarray(asset, float)
     n = len(y)
@@ -121,16 +136,36 @@ def alpha_tstat(strat: np.ndarray, asset: np.ndarray) -> float:
     X = np.column_stack([np.ones(n), x])
     try:
         beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+        xtx_inv = np.linalg.inv(X.T @ X)
     except np.linalg.LinAlgError:
         return 0.0
     resid = y - X @ beta
-    s2 = resid @ resid / max(n - 2, 1)
-    try:
-        cov = s2 * np.linalg.inv(X.T @ X)
-    except np.linalg.LinAlgError:
-        return 0.0
+    L = newey_west_lags(n) if lags is None else int(lags)
+    if L <= 0:
+        cov = resid @ resid / max(n - 2, 1) * xtx_inv
+    else:
+        xu = X * resid[:, None]
+        S = xu.T @ xu
+        for l in range(1, min(L, n - 1) + 1):
+            g = xu[l:].T @ xu[:-l]
+            S += (1.0 - l / (L + 1.0)) * (g + g.T)
+        cov = xtx_inv @ S @ xtx_inv * (n / max(n - 2, 1))
     se = math.sqrt(max(cov[0, 0], 1e-30))
     return float(beta[0] / se)
+
+
+def bh_cutoff(pvals, q: float, m: int | None = None) -> float:
+    """Seuil de Benjamini-Hochberg : plus grande p_(k) telle que p_(k) <= q·k/m.
+    Retourne -1 si aucune découverte. ``m`` = nombre total de tests (les tests pas encore
+    faits comptent comme p = 1, ce qui ne change rien au seuil mais garde m honnête)."""
+    p = np.sort(np.asarray([v for v in pvals if v is not None and np.isfinite(v)], float))
+    m = max(int(m if m is not None else len(p)), len(p), 1)
+    if len(p) == 0:
+        return -1.0
+    ok = p <= q * np.arange(1, len(p) + 1) / m
+    if not ok.any():
+        return -1.0
+    return float(p[np.nonzero(ok)[0][-1]])
 
 
 def subperiod_consistency(r: np.ndarray, pos: np.ndarray, k: int = 4) -> float:
@@ -212,7 +247,8 @@ def evaluate(bt: BacktestResult, ppy: float, n_trials: int, var_trials: float | 
     mom = _moments(r[:split])
     dsr = deflated_sharpe(r[:split], max(n_trials, 1), var, mom)
     psr = deflated_sharpe(r[:split], 1, var, mom)
-    alpha_t = alpha_tstat(r[:split], a[:split])
+    holding = (np.abs(pos[:split]) > 0).sum() / max(is_m["n_trades"], 1)
+    alpha_t = alpha_tstat(r[:split], a[:split], newey_west_lags(split, holding))
     consistency = subperiod_consistency(r[:split], pos[:split])
     bh_sharpe = ann_sharpe(a[:split], ppy)
 

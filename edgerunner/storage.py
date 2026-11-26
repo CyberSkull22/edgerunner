@@ -37,7 +37,9 @@ CREATE TABLE IF NOT EXISTS assets (
     fail_count INTEGER DEFAULT 0,
     next_retry REAL DEFAULT 0,
     last_error TEXT,
-    quality TEXT
+    quality TEXT,
+    kind TEXT NOT NULL DEFAULT 'price',
+    role TEXT NOT NULL DEFAULT 'trade'
 );
 CREATE TABLE IF NOT EXISTS hypotheses (
     id TEXT PRIMARY KEY,
@@ -74,6 +76,7 @@ CREATE TABLE IF NOT EXISTS results (
 );
 CREATE INDEX IF NOT EXISTS idx_res_verdict ON results(verdict, score);
 CREATE INDEX IF NOT EXISTS idx_res_asset ON results(asset_key);
+CREATE INDEX IF NOT EXISTS idx_res_cell ON results(asset_key, family);
 -- Registre des edges : une ligne par edge ayant été validé AU MOINS UNE FOIS.
 -- Jamais supprimé ; le snapshot de validation (first_*) n'est jamais écrasé.
 CREATE TABLE IF NOT EXISTS edge_registry (
@@ -123,6 +126,49 @@ CREATE TABLE IF NOT EXISTS graveyard (
     final_metrics TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_grave_died ON graveyard(died_at);
+-- Paper trading : un portefeuille fictif par « vie » d'edge (edge_gen = nb de morts à l'ouverture).
+CREATE TABLE IF NOT EXISTS paper_books (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hyp_id TEXT NOT NULL,
+    edge_gen INTEGER NOT NULL DEFAULT 0,
+    asset_key TEXT NOT NULL,
+    family TEXT NOT NULL,
+    status TEXT NOT NULL,              -- open | closed
+    opened_at REAL NOT NULL,
+    start_bar TEXT NOT NULL,
+    last_bar TEXT NOT NULL,
+    last_close REAL NOT NULL,
+    position REAL NOT NULL,
+    cost_bps REAL NOT NULL,
+    ppy REAL NOT NULL,
+    equity REAL NOT NULL DEFAULT 1,
+    peak REAL NOT NULL DEFAULT 1,
+    max_dd REAL NOT NULL DEFAULT 0,
+    n_bars INTEGER NOT NULL DEFAULT 0,
+    n_trades INTEGER NOT NULL DEFAULT 0,
+    sum_r REAL NOT NULL DEFAULT 0,
+    sum_r2 REAL NOT NULL DEFAULT 0,
+    sharpe REAL,
+    verdict TEXT NOT NULL DEFAULT 'warming',
+    updated_at REAL,
+    closed_at REAL,
+    close_reason TEXT                  -- edge_dead | max_dd | disabled
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_gen ON paper_books(hyp_id, edge_gen);
+CREATE INDEX IF NOT EXISTS idx_paper_status ON paper_books(status);
+-- Journal append-only des barres jouées en paper (jamais recalculé).
+CREATE TABLE IF NOT EXISTS paper_marks (
+    book_id INTEGER NOT NULL,
+    bar_ts TEXT NOT NULL,
+    close REAL NOT NULL,
+    position REAL NOT NULL,
+    new_position REAL NOT NULL,
+    ret REAL NOT NULL,
+    cost REAL NOT NULL,
+    equity REAL NOT NULL,
+    recorded_at REAL NOT NULL,
+    PRIMARY KEY (book_id, bar_ts)
+);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,8 +181,15 @@ CREATE TABLE IF NOT EXISTS events (
 
 ASSET_FIELDS = {
     "first_bar", "last_bar", "n_bars", "last_fetch", "fail_count",
-    "next_retry", "last_error", "quality", "asset_class", "grp",
+    "next_retry", "last_error", "quality", "asset_class", "grp", "kind", "role",
 }
+# Colonnes ajoutées après la première version du schéma : (table, colonne, définition).
+MIGRATIONS = [
+    ("assets", "kind", "TEXT NOT NULL DEFAULT 'price'"),
+    ("assets", "role", "TEXT NOT NULL DEFAULT 'trade'"),
+    # position détenue AVANT la dernière décision (exécution next_open : porte le gap de nuit)
+    ("paper_books", "prev_position", "REAL"),
+]
 RESULT_COLUMNS = [
     "hyp_id", "asset_key", "family", "verdict", "score", "is_sharpe", "is_sr_pp",
     "oos_sharpe", "fwd_sharpe", "fwd_bars", "dsr", "n_trades", "max_dd", "metrics",
@@ -178,9 +231,17 @@ class Store:
         self.conn.execute("PRAGMA busy_timeout=30000")
         with self.conn:
             self.conn.executescript(SCHEMA)
+            self._migrate()
         self._event_counter = 0
         self.journal_path = self.data_dir / "edges_journal.jsonl"
         self.reconcile_registry()
+
+    def _migrate(self) -> None:
+        """Ajoute les colonnes manquantes d'une base créée par une version antérieure."""
+        for table, col, ddl in MIGRATIONS:
+            cols = {r[1] for r in self.conn.execute(f"PRAGMA table_info({table})")}
+            if col not in cols:
+                self.conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ddl}")
 
     # ------------------------------------------------------------------ utils
     def close(self) -> None:
@@ -235,10 +296,11 @@ class Store:
     def upsert_asset(self, spec) -> None:
         with self.tx() as c:
             c.execute(
-                "INSERT INTO assets(key, symbol, source, timeframe, asset_class, grp) "
-                "VALUES(?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
-                "asset_class=excluded.asset_class, grp=excluded.grp",
-                (spec.key, spec.symbol, spec.source, spec.timeframe, spec.asset_class, spec.group),
+                "INSERT INTO assets(key, symbol, source, timeframe, asset_class, grp, kind, role) "
+                "VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET "
+                "asset_class=excluded.asset_class, grp=excluded.grp, kind=excluded.kind, role=excluded.role",
+                (spec.key, spec.symbol, spec.source, spec.timeframe, spec.asset_class, spec.group,
+                 getattr(spec, "kind", "price"), getattr(spec, "role", "trade")),
             )
 
     def get_asset(self, key: str) -> dict | None:
@@ -495,6 +557,90 @@ class Store:
         out["buried"] = self.conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
         return out
 
+    # ---------------------------------------------------------- paper trading
+    def edges_to_paper(self) -> list[dict]:
+        """Edges vivants sans portefeuille paper pour leur vie actuelle (deaths = génération)."""
+        return self._decode(self._rows(
+            "SELECT g.* FROM edge_registry g WHERE g.status='alive' AND NOT EXISTS ("
+            "SELECT 1 FROM paper_books p WHERE p.hyp_id=g.hyp_id AND p.edge_gen=g.deaths) "
+            "ORDER BY g.validated_at"), "params")
+
+    def open_paper_book(self, hyp_id: str, edge_gen: int, asset_key: str, family: str, start_bar: str,
+                        close: float, position: float, cost_bps: float, ppy: float, entry_cost: float,
+                        now: float) -> int | None:
+        """Ouvre un portefeuille (idempotent : un seul par (edge, génération)). Retourne son id."""
+        equity = 1.0 - entry_cost
+        with self.tx() as c:
+            cur = c.execute(
+                "INSERT OR IGNORE INTO paper_books(hyp_id, edge_gen, asset_key, family, status, opened_at, "
+                "start_bar, last_bar, last_close, position, cost_bps, ppy, equity, peak, max_dd, n_trades, "
+                "updated_at, prev_position) VALUES(?,?,?,?,'open',?,?,?,?,?,?,?,?,1,?,?,?,0)",
+                (hyp_id, edge_gen, asset_key, family, now, start_bar, start_bar, close, position, cost_bps,
+                 ppy, equity, 1 - equity, int(abs(position) > 1e-12), now))
+            if cur.rowcount == 0:
+                return None
+            book_id = cur.lastrowid
+            c.execute(
+                "INSERT INTO paper_marks(book_id, bar_ts, close, position, new_position, ret, cost, equity, "
+                "recorded_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (book_id, start_bar, close, 0.0, position, -entry_cost, entry_cost, equity, now))
+        return book_id
+
+    def open_paper_books(self) -> list[dict]:
+        return self._rows(
+            "SELECT p.*, g.status AS edge_status, g.deaths AS edge_deaths FROM paper_books p "
+            "LEFT JOIN edge_registry g ON g.hyp_id=p.hyp_id WHERE p.status='open' ORDER BY p.id")
+
+    def record_paper_step(self, book_id: int, state, sharpe: float | None, verdict: str, now: float,
+                          close_reason: str | None = None) -> None:
+        """Avance un portefeuille et journalise ses barres dans UNE transaction (reprise sûre)."""
+        with self.tx() as c:
+            c.executemany(
+                "INSERT OR IGNORE INTO paper_marks(book_id, bar_ts, close, position, new_position, ret, cost, "
+                "equity, recorded_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                [(book_id, m["bar_ts"], m["close"], m["position"], m["new_position"], m["ret"], m["cost"],
+                  m["equity"], now) for m in state.marks])
+            c.execute(
+                "UPDATE paper_books SET last_bar=?, last_close=?, position=?, equity=?, peak=?, max_dd=?, "
+                "n_bars=?, n_trades=?, sum_r=?, sum_r2=?, sharpe=?, verdict=?, updated_at=?, prev_position=?, "
+                "status=CASE WHEN ? IS NULL THEN status ELSE 'closed' END, "
+                "closed_at=CASE WHEN ? IS NULL THEN closed_at ELSE ? END, "
+                "close_reason=COALESCE(?, close_reason) WHERE id=?",
+                (state.last_bar.isoformat(), state.last_close, state.position, state.equity, state.peak,
+                 state.max_dd, state.n_bars, state.n_trades, state.sum_r, state.sum_r2, sharpe, verdict, now,
+                 state.prev_position, close_reason, close_reason, now, close_reason, book_id))
+
+    def close_paper_book(self, book_id: int, reason: str, now: float) -> None:
+        with self.tx() as c:
+            c.execute("UPDATE paper_books SET status='closed', closed_at=?, close_reason=?, updated_at=? "
+                      "WHERE id=? AND status='open'", (now, reason, now, book_id))
+
+    def paper_books(self, status: str | None = None, hyp_id: str | None = None, limit: int = 1000) -> list[dict]:
+        sql = ("SELECT p.*, h.params, h.leader_key, a.symbol, a.timeframe, a.asset_class, "
+               "g.status AS edge_status FROM paper_books p "
+               "LEFT JOIN hypotheses h ON h.id=p.hyp_id LEFT JOIN assets a ON a.key=p.asset_key "
+               "LEFT JOIN edge_registry g ON g.hyp_id=p.hyp_id WHERE 1=1")
+        args: list[Any] = []
+        if status:
+            sql += " AND p.status=?"
+            args.append(status)
+        if hyp_id:
+            sql += " AND p.hyp_id=?"
+            args.append(hyp_id)
+        sql += " ORDER BY p.status DESC, p.opened_at DESC LIMIT ?"
+        args.append(limit)
+        return self._decode(self._rows(sql, args), "params")
+
+    def paper_marks(self, book_id: int) -> list[dict]:
+        return self._rows("SELECT * FROM paper_marks WHERE book_id=? ORDER BY bar_ts", (book_id,))
+
+    def paper_counts(self) -> dict[str, int]:
+        out = {f"open_{r['verdict']}": r["n"] for r in self._rows(
+            "SELECT verdict, COUNT(*) AS n FROM paper_books WHERE status='open' GROUP BY verdict")}
+        out["open"] = sum(out.values())
+        out["closed"] = self.conn.execute("SELECT COUNT(*) FROM paper_books WHERE status='closed'").fetchone()[0]
+        return out
+
     def claimable_count(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
         return self.conn.execute(
@@ -552,10 +698,44 @@ class Store:
         return rows[0]
 
     # ---------------------------------------------------------------- results
-    def trial_srs(self, asset_key: str) -> list[float]:
-        """Sharpe IS (par période) de tous les essais déjà faits sur l'actif."""
+    def trial_srs(self, asset_key: str, family: str | None = None) -> list[float]:
+        """Sharpe IS (par période) des essais déjà faits sur l'actif (et la famille si donnée)."""
+        if family is None:
+            return [r[0] for r in self.conn.execute(
+                "SELECT is_sr_pp FROM results WHERE asset_key=? AND is_sr_pp IS NOT NULL", (asset_key,))]
         return [r[0] for r in self.conn.execute(
-            "SELECT is_sr_pp FROM results WHERE asset_key=? AND is_sr_pp IS NOT NULL", (asset_key,))]
+            "SELECT is_sr_pp FROM results WHERE asset_key=? AND family=? AND is_sr_pp IS NOT NULL",
+            (asset_key, family))]
+
+    def cell_best_dsr(self) -> dict[tuple[str, str], float]:
+        """Meilleur DSR de chaque cellule (actif, famille) — entrée du contrôle FDR global."""
+        return {(r[0], r[1]): float(r[2]) for r in self.conn.execute(
+            "SELECT asset_key, family, MAX(dsr) FROM results WHERE dsr IS NOT NULL GROUP BY asset_key, family")}
+
+    def compact_results(self, compact_fn, batch: int = 2000) -> int:
+        """Réécrit `metrics` en version compacte pour les verdicts sans suivi. Retourne le nb de lignes."""
+        done = 0
+        last = ""
+        while True:
+            rows = self.conn.execute(
+                "SELECT hyp_id, verdict, metrics FROM results WHERE hyp_id > ? AND verdict IN "
+                "('rejected','insufficient') ORDER BY hyp_id LIMIT ?", (last, batch)).fetchall()
+            if not rows:
+                return done
+            upd = []
+            for r in rows:
+                m = json.loads(r["metrics"]) if r["metrics"] else {}
+                small = compact_fn({"verdict": r["verdict"], "metrics": m})["metrics"]
+                new = dumps(small)
+                if new != r["metrics"]:
+                    upd.append((new, r["hyp_id"]))
+            with self.tx() as c:
+                c.executemany("UPDATE results SET metrics=? WHERE hyp_id=?", upd)
+            done += len(upd)
+            last = rows[-1]["hyp_id"]
+
+    def vacuum(self) -> None:
+        self.conn.execute("VACUUM")
 
     def trial_stats(self, asset_key: str) -> tuple[int, float | None]:
         """Nombre d'essais déjà faits sur l'actif + variance des Sharpe IS (par période)."""

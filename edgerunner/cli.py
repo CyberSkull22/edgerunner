@@ -5,6 +5,9 @@
     edgerunner status
     edgerunner stop
     edgerunner universe
+    edgerunner paper [--all]
+    edgerunner compact          (allège la base : métriques des rejets + VACUUM)
+    edgerunner reset-research   (archive state.db et repart à zéro ; les barres sont gardées)
 """
 
 from __future__ import annotations
@@ -40,7 +43,7 @@ def _serve_dashboard(cfg, host: str, port: int, background: bool = False):
 
     from .dashboard.app import create_app
 
-    app = create_app(cfg.settings.data_dir, cost_lookup=cfg.settings.costs_bps)
+    app = create_app(cfg.settings.data_dir, settings=cfg.settings)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning")
     server = uvicorn.Server(config)
     if background:
@@ -129,12 +132,84 @@ def cmd_graveyard(args) -> int:
     return 0
 
 
+def cmd_paper(args) -> int:
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    with Store(cfg.settings.data_dir) as st:
+        rows = st.paper_books(status=None if args.all else "open")
+    if not rows:
+        print("Aucun portefeuille paper (ils s'ouvrent automatiquement pour chaque edge validé vivant).")
+    for r in rows:
+        sr = f"{r['sharpe']:5.2f}" if r.get("sharpe") is not None else "    —"
+        state = r["verdict"] if r["status"] == "open" else f"closed:{r['close_reason']}"
+        print(f"[{state:14s}] {r['asset_key']:28s} {r['family']:20s} {json.dumps(r['params']):45s} "
+              f"rend {r['equity'] - 1:+7.2%}  SR {sr}  DD {r['max_dd']:6.1%}  {r['n_bars']:4d} barres  "
+              f"pos {r['position']:+.2f}")
+    return 0
+
+
 def cmd_stop(args) -> int:
     from .runner import request_stop_file
 
     cfg = load_config(args.config)
     request_stop_file(cfg.settings.data_dir)
     print("Demande d'arrêt envoyée (le runner s'arrête après l'unité de travail en cours).")
+    return 0
+
+
+def _runner_alive(st) -> bool:
+    hb = st.get_kv("runner") or {}
+    return hb.get("state") == "running" and time.time() - float(hb.get("ts", 0)) < 600
+
+
+def cmd_compact(args) -> int:
+    from .engine import compact_metrics
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    db = cfg.settings.data_dir / "state.db"
+    before = db.stat().st_size if db.exists() else 0
+    with Store(cfg.settings.data_dir) as st:
+        if _runner_alive(st):
+            print("Un runner est actif : `edgerunner stop` d'abord (VACUUM exige un accès exclusif).")
+            return 2
+        n = st.compact_results(compact_metrics)
+        st.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        st.vacuum()
+    after = db.stat().st_size
+    print(f"{n} résultats compactés ; base {before / 1e6:.1f} Mo -> {after / 1e6:.1f} Mo")
+    return 0
+
+
+def cmd_reset_research(args) -> int:
+    """Archive la base (hypothèses, résultats, registre, paper) : à faire après un changement
+    de méthodologie, sinon les anciens verdicts — obtenus avec d'autres règles — restent
+    mélangés aux nouveaux. Les barres Parquet sont conservées (pas de re-téléchargement)."""
+    import shutil
+
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    d = cfg.settings.data_dir
+    if not (d / "state.db").exists():
+        print("Aucune base à archiver.")
+        return 0
+    with Store(d) as st:
+        if _runner_alive(st):
+            print("Un runner est actif : `edgerunner stop` d'abord.")
+            return 2
+        st.conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    if not args.yes:
+        print(f"Archiverait {d / 'state.db'} (+ journal des edges) dans {d / 'archive'}/<date>/. "
+              f"Relancer avec --yes pour confirmer.")
+        return 1
+    dest = d / "archive" / time.strftime("%Y%m%d-%H%M%S")
+    dest.mkdir(parents=True)
+    for name in ("state.db", "state.db-wal", "state.db-shm", "edges_journal.jsonl"):
+        if (d / name).exists():
+            shutil.move(str(d / name), str(dest / name))
+    print(f"Base archivée dans {dest}. Le prochain `edgerunner run` repart d'une recherche vierge.")
     return 0
 
 
@@ -173,7 +248,14 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--all", action="store_true")
     e.set_defaults(fn=cmd_edges)
     sub.add_parser("graveyard", help="Cimetière des edges morts").set_defaults(fn=cmd_graveyard)
+    pp = sub.add_parser("paper", help="Portefeuilles paper des edges validés (ouverts ; --all pour tous)")
+    pp.add_argument("--all", action="store_true")
+    pp.set_defaults(fn=cmd_paper)
     sub.add_parser("universe", help="Liste l'univers d'actifs").set_defaults(fn=cmd_universe)
+    sub.add_parser("compact", help="Allège la base (métriques des rejets) puis VACUUM").set_defaults(fn=cmd_compact)
+    rr = sub.add_parser("reset-research", help="Archive la base de recherche et repart à zéro (barres gardées)")
+    rr.add_argument("--yes", action="store_true", help="Confirme l'archivage")
+    rr.set_defaults(fn=cmd_reset_research)
 
     args = p.parse_args(argv)
     return args.fn(args)

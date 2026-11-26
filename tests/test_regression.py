@@ -34,6 +34,9 @@ GOLDEN_PARAMS = {
     "vol_regime": {"window": 20, "regime": "long_low_vol"},
     "trend_low_vol": {"lookback": 20, "window": 20},
     "lead_lag": {"lookback": 1, "direction": 1},
+    "feature_regime": {"window": 60, "when": "above", "action": 1},
+    "feature_zscore": {"window": 60, "entry": 1.0, "direction": -1},
+    "feature_trend": {"lookback": 5, "direction": 1},
 }
 
 
