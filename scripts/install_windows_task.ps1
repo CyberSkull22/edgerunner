@@ -1,7 +1,8 @@
-# Enregistre une tâche planifiée Windows qui lance EdgeRunner à l'ouverture de session
-# et le relance s'il s'arrête. À exécuter manuellement (une fois) :
+# Enregistre une tache planifiee Windows qui lance EdgeRunner a l'ouverture de session
+# et le relance s'il s'arrete. A executer manuellement (une fois) :
 #   powershell -ExecutionPolicy Bypass -File scripts\install_windows_task.ps1
-# Désinstaller : Unregister-ScheduledTask -TaskName EdgeRunner -Confirm:$false
+# Desinstaller : Unregister-ScheduledTask -TaskName EdgeRunner -Confirm:$false
+# NB : fichier volontairement en ASCII pur (Windows PowerShell 5.1 lit les .ps1 sans BOM en ANSI).
 $repo = Split-Path -Parent $PSScriptRoot
 $script = Join-Path $repo "scripts\run_forever.ps1"
 $action = New-ScheduledTaskAction -Execute "powershell.exe" `
@@ -13,5 +14,5 @@ $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoi
     -StartWhenAvailable
 Register-ScheduledTask -TaskName "EdgeRunner" -Action $action -Trigger $trigger -Settings $settings `
     -Description "Recherche d'edges 24/7" -Force
-Write-Host "Tâche 'EdgeRunner' installée. Dashboard : http://127.0.0.1:8050"
-Write-Host "Pensez à désactiver la mise en veille (Paramètres > Alimentation) pour un vrai 24/7."
+Write-Host "Tache 'EdgeRunner' installee. Dashboard : http://127.0.0.1:8050"
+Write-Host "Pensez a desactiver la mise en veille (Parametres > Alimentation) pour un vrai 24/7."
