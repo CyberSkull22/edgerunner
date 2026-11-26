@@ -47,6 +47,7 @@ class Pipeline:
         self.heartbeat: Callable[[str], None] = lambda stage: None
         self._asset_classes = {a.key: a.asset_class for a in config.assets}
         self._trials: dict[str, list[float]] = {}
+        self._last_proposed = 0
 
     # ------------------------------------------------------------ evaluation
     def _trial_srs(self, key: str) -> list[float]:
@@ -75,7 +76,15 @@ class Pipeline:
         return ds, bt
 
     def evaluate_hypothesis(self, hyp: dict) -> dict:
+        return self._evaluate(hyp)[0]
+
+    def _evaluate(self, hyp: dict):
+        """Retourne (résultat, dataset, backtest) — évite de recalculer le backtest en revalidation."""
         ds, bt = self.backtest_hypothesis(hyp)
+        res = self._score(hyp, ds, bt)
+        return res, ds, bt
+
+    def _score(self, hyp: dict, ds, bt) -> dict:
         now = self.clock()
         base = {"asset_key": hyp["asset_key"], "family": hyp["family"], "evaluated_at": now}
         if bt is None:
@@ -119,16 +128,6 @@ class Pipeline:
                     return stats
                 try:
                     res = self.evaluate_hypothesis(hyp)
-                    self.store.complete_hypothesis(hyp["id"], res, self.clock())
-                    if res.get("is_sr_pp") is not None:
-                        self._trial_srs(hyp["asset_key"]).append(res["is_sr_pp"])
-                    stats["evaluated"] += 1
-                    stats["verdicts"][res["verdict"]] = stats["verdicts"].get(res["verdict"], 0) + 1
-                    if res["verdict"] == "validated":
-                        self.store.log_event(
-                            "info", "evaluate",
-                            f"EDGE validé: {hyp['asset_key']} {hyp['family']} {hyp['params']} "
-                            f"IS={res['is_sharpe']:.2f} OOS={res['oos_sharpe']:.2f} DSR={res['dsr']:.2f}")
                 except Exception as e:
                     stats["errors"] += 1
                     status = self.store.fail_hypothesis(
@@ -136,6 +135,16 @@ class Pipeline:
                         self.s.max_attempts, self.clock())
                     if status == "error":
                         self.store.log_event("error", "evaluate", f"{hyp['id']} abandonnée: {type(e).__name__}: {e}")
+                    continue
+                # Hors du try : une erreur d'écriture en base doit faire échouer le cycle (la
+                # location expirera et l'hypothèse sera reprise), pas être comptée comme un
+                # échec de l'hypothèse — un edge validé n'est donc jamais perdu silencieusement.
+                event = self.store.complete_hypothesis(hyp["id"], res, self.clock())
+                if res.get("is_sr_pp") is not None:
+                    self._trial_srs(hyp["asset_key"]).append(res["is_sr_pp"])
+                stats["evaluated"] += 1
+                stats["verdicts"][res["verdict"]] = stats["verdicts"].get(res["verdict"], 0) + 1
+                self._log_lifecycle(event, hyp, res)
             self.heartbeat("evaluate")
         return stats
 
@@ -153,13 +162,13 @@ class Pipeline:
             if hyp is None:
                 continue
             try:
-                res = self.evaluate_hypothesis(hyp)
+                res, ds, bt = self._evaluate(hyp)
             except Exception as e:
                 self.store.log_event("warning", "revalidate", f"{row['hyp_id']}: {e}")
                 continue
-            frozen = row.get("frozen_end") or row.get("data_end")
+            reg = self.store.get_registry_entry(hyp["id"]) or {}
+            frozen = reg.get("frozen_end") or row.get("frozen_end") or row.get("data_end")
             res["frozen_end"] = frozen
-            ds, bt = self.backtest_hypothesis(hyp)
             if bt is not None and frozen:
                 fwd = forward_metrics(bt, pd.Timestamp(frozen), ds.ppy)
                 res["fwd_bars"] = fwd["fwd_bars"]
@@ -168,13 +177,28 @@ class Pipeline:
                 if fwd["fwd_bars"] >= th.decay_min_bars and (fwd["fwd_sharpe"] or 0) < 0:
                     res["verdict"] = "decayed"
                     stats["decayed"] += 1
-                    self.store.log_event("warning", "revalidate",
-                                         f"Edge en décroissance: {hyp['asset_key']} {hyp['family']} {hyp['params']}")
             if res["verdict"] not in ("validated", "decayed"):
                 stats["demoted"] += 1
-            self.store.complete_hypothesis(hyp["id"], res, self.clock())
+            event = self.store.complete_hypothesis(hyp["id"], res, self.clock())
+            self._log_lifecycle(event, hyp, res)
             stats["revalidated"] += 1
         return stats
+
+    def _log_lifecycle(self, event: str | None, hyp: dict, res: dict) -> None:
+        if not event:
+            return
+        desc = f"{hyp['asset_key']} {hyp['family']} {hyp['params']}"
+        if hyp.get("leader_key"):
+            desc += f" <- {hyp['leader_key']}"
+        f = lambda k: f"{res[k]:.2f}" if res.get(k) is not None else "—"
+        if event == "validated":
+            self.store.log_event("info", "edge", f"EDGE validé: {desc} IS={f('is_sharpe')} "
+                                                 f"OOS={f('oos_sharpe')} DSR={f('dsr')}")
+        elif event == "revived":
+            self.store.log_event("info", "edge", f"Edge ressuscité: {desc}")
+        elif event == "died":
+            self.store.log_event("warning", "graveyard",
+                                 f"Edge mort ({res['verdict']}): {desc} fwd={f('fwd_sharpe')} -> cimetière")
 
     # ------------------------------------------------------------------ cycle
     def run_cycle(self, should_stop: StopFn = _never) -> dict:
@@ -193,6 +217,7 @@ class Pipeline:
             proposals = self.research.propose(eligible, self.s.hypotheses_per_cycle)
             inserted = self.store.insert_hypotheses(proposals, self.clock())
         out["research"] = {"proposed": inserted, "pending_before": pending}
+        self._last_proposed = inserted
         if should_stop():
             return out
 
@@ -206,8 +231,17 @@ class Pipeline:
         self.store.set_kv("last_cycle", out)
         return out
 
-    def has_backlog(self) -> bool:
-        return self.store.hypothesis_counts().get("pending", 0) > 0
+    def has_more_work(self) -> bool:
+        """Vrai s'il faut enchaîner un cycle tout de suite :
+        - des hypothèses sont réclamables maintenant (pas celles en attente de retry), ou
+        - le dernier cycle a encore trouvé des hypothèses nouvelles (espace non épuisé).
+        Avant ce correctif, le runner dormait idle_sleep (120 s) entre chaque lot de 400
+        hypothèses alors que l'espace de recherche était loin d'être épuisé."""
+        if self.store.claimable_count(self.clock()) > 0:
+            return True
+        return self._last_proposed > 0
+
+    has_backlog = has_more_work  # compat
 
 
 def family_catalog() -> list[dict]:

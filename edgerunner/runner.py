@@ -119,8 +119,8 @@ class Runner:
                     break
                 if failures:
                     delay = min(self.s.idle_sleep_seconds * 2 ** failures, 3600)
-                elif self.pipeline.has_backlog():
-                    delay = 0.5
+                elif self.pipeline.has_more_work():
+                    delay = 0.2
                 else:
                     delay = self.s.idle_sleep_seconds
                 self._interruptible_sleep(delay)

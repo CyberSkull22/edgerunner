@@ -65,6 +65,24 @@ def test_stale_runner_detected(client):
     assert c.get("/api/summary").json()["runner"]["state"] == "stale"
 
 
+def test_registry_graveyard_activity(client):
+    c, p = client
+    s = c.get("/api/summary").json()
+    alive = c.get("/api/registry", params={"status": "alive"}).json()
+    assert len(alive) == s["registry"].get("alive", 0) == s["verdicts"].get("validated", 0)
+    assert all(r["status"] == "alive" and isinstance(r["params"], dict) for r in alive)
+    assert c.get("/api/graveyard").json() == []
+    hid = alive[0]["hyp_id"]
+    p.store.complete_hypothesis(hid, {**p.store.get_result(hid), "verdict": "decayed"})
+    grave = c.get("/api/graveyard").json()
+    assert [g["hyp_id"] for g in grave] == [hid] and grave[0]["cause"] == "decayed"
+    d = c.get(f"/api/edge/{hid}").json()
+    assert d["registry"]["status"] == "dead" and len(d["deaths"]) == 1
+    act = c.get("/api/activity", params={"hours": 24, "bucket": 3600}).json()
+    assert sum(a["n"] for a in act) == 300
+    assert s["throughput_per_min"] >= 0
+
+
 def test_dashboard_on_empty_store(tmp_path):
     with TestClient(create_app(tmp_path)) as c:
         s = c.get("/api/summary").json()

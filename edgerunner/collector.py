@@ -236,6 +236,7 @@ class Collector:
         self.clock = clock
         self.sleep = sleep
         self._last_call: dict[str, float] = {}
+        self._registered: set[str] = set()
 
     def is_due(self, row: dict, now: float) -> bool:
         if (row.get("next_retry") or 0) > now:
@@ -300,9 +301,12 @@ class Collector:
     def collect(self, specs: list[AssetSpec], should_stop: Callable[[], bool] = lambda: False,
                 on_progress: Callable[[str], None] | None = None) -> dict:
         stats = {"due": 0, "ok": 0, "failed": 0, "new_bars": 0, "skipped": 0}
+        # enregistrement des actifs une seule fois par process (évitait 128 écritures par cycle)
         for spec in specs:
-            self.store.upsert_asset(spec)
-        rows = {r["key"]: r for r in self.store.list_assets()}
+            if spec.key not in self._registered:
+                self.store.upsert_asset(spec)
+                self._registered.add(spec.key)
+        rows ={r["key"]: r for r in self.store.list_assets()}
         for spec in specs:
             if should_stop():
                 break

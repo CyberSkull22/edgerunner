@@ -83,17 +83,31 @@ def expected_max_sharpe(n_trials: int, var_trials: float) -> float:
     return float(math.sqrt(var_trials) * ((1 - EULER_GAMMA) * a + EULER_GAMMA * b))
 
 
-def deflated_sharpe(r, n_trials: int, var_trials: float) -> float:
+def _moments(r: np.ndarray) -> tuple[float, float]:
+    """Skewness et kurtosis (non-excédentaire) sans biais — identiques à
+    scipy.stats.skew/kurtosis(bias=False) mais ~10x plus rapides."""
+    n = len(r)
+    if n < 4:
+        return 0.0, 3.0
+    d = r - r.mean()
+    m2 = float(np.mean(d * d))
+    if m2 <= 0:
+        return 0.0, 3.0
+    m3 = float(np.mean(d ** 3))
+    m4 = float(np.mean(d ** 4))
+    g1 = m3 / m2 ** 1.5
+    g2 = m4 / m2 ** 2 - 3.0
+    sk = math.sqrt(n * (n - 1)) / (n - 2) * g1
+    ku = ((n + 1) * g2 + 6.0) * (n - 1) / ((n - 2) * (n - 3)) + 3.0
+    return (sk if math.isfinite(sk) else 0.0), (ku if math.isfinite(ku) else 3.0)
+
+
+def deflated_sharpe(r, n_trials: int, var_trials: float, _moments_cache: tuple | None = None) -> float:
     r = np.asarray(r, dtype=float)
     if len(r) < 3 or np.std(r) < 1e-12:
         return 0.0
     sr = sharpe_pp(r)
-    sk = float(stats.skew(r, bias=False))
-    ku = float(stats.kurtosis(r, fisher=False, bias=False))
-    if not np.isfinite(sk):
-        sk = 0.0
-    if not np.isfinite(ku):
-        ku = 3.0
+    sk, ku = _moments_cache or _moments(r)
     return probabilistic_sharpe(sr, len(r), sk, ku, expected_max_sharpe(n_trials, var_trials))
 
 
@@ -195,8 +209,9 @@ def evaluate(bt: BacktestResult, ppy: float, n_trials: int, var_trials: float | 
     is_m = segment_metrics(r[:split], pos[:split], to[:split], ppy)
     oos_m = segment_metrics(r[split:], pos[split:], to[split:], ppy)
     var = var_trials if (var_trials is not None and var_trials > 0) else null_trial_variance(split)
-    dsr = deflated_sharpe(r[:split], max(n_trials, 1), var)
-    psr = deflated_sharpe(r[:split], 1, var)
+    mom = _moments(r[:split])
+    dsr = deflated_sharpe(r[:split], max(n_trials, 1), var, mom)
+    psr = deflated_sharpe(r[:split], 1, var, mom)
     alpha_t = alpha_tstat(r[:split], a[:split])
     consistency = subperiod_consistency(r[:split], pos[:split])
     bh_sharpe = ann_sharpe(a[:split], ppy)

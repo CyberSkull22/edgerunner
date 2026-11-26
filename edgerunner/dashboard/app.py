@@ -52,11 +52,14 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI
         if state == "running" and age is not None and age > 900:
             state = "stale"
         assets = st.list_assets()
+        recent = st.conn.execute("SELECT COUNT(*) FROM results WHERE evaluated_at >= ?", (now - 600,)).fetchone()[0]
         return _clean_json({
             "now": now,
             "runner": {**hb, "state": state, "age_s": age},
             "hypotheses": st.hypothesis_counts(),
             "verdicts": st.verdict_counts(),
+            "registry": st.registry_counts(),
+            "throughput_per_min": recent / 10.0,
             "assets": {
                 "total": len(assets),
                 "with_data": sum(1 for a in assets if (a.get("n_bars") or 0) > 0),
@@ -113,7 +116,23 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI
                 "split_ts": res["metrics"].get("split_ts"),
                 "frozen_end": res.get("frozen_end"),
             }
-        return _clean_json({"hypothesis": hyp, "result": res, "curve": curve})
+        deaths = [g for g in st._rows("SELECT * FROM graveyard WHERE hyp_id=? ORDER BY died_at", (hyp_id,))]
+        for g in deaths:
+            g.pop("final_metrics", None)
+        return _clean_json({"hypothesis": hyp, "result": res, "curve": curve,
+                            "registry": st.get_registry_entry(hyp_id), "deaths": deaths})
+
+    @app.get("/api/registry")
+    def registry(status: str | None = Query(None), limit: int = Query(500, ge=1, le=5000)):
+        return _clean_json(store().registry(status=status or None, limit=limit))
+
+    @app.get("/api/graveyard")
+    def graveyard(limit: int = Query(500, ge=1, le=5000)):
+        return _clean_json(store().graveyard(limit=limit))
+
+    @app.get("/api/activity")
+    def activity(hours: float = Query(6, gt=0, le=24 * 14), bucket: int = Query(300, ge=60, le=86400)):
+        return _clean_json(store().activity(time.time() - hours * 3600, bucket))
 
     @app.get("/api/families")
     def families():

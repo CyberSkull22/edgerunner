@@ -74,6 +74,55 @@ CREATE TABLE IF NOT EXISTS results (
 );
 CREATE INDEX IF NOT EXISTS idx_res_verdict ON results(verdict, score);
 CREATE INDEX IF NOT EXISTS idx_res_asset ON results(asset_key);
+-- Registre des edges : une ligne par edge ayant été validé AU MOINS UNE FOIS.
+-- Jamais supprimé ; le snapshot de validation (first_*) n'est jamais écrasé.
+CREATE TABLE IF NOT EXISTS edge_registry (
+    hyp_id TEXT PRIMARY KEY,
+    asset_key TEXT NOT NULL,
+    family TEXT NOT NULL,
+    params TEXT NOT NULL,
+    leader_key TEXT,
+    status TEXT NOT NULL,              -- alive | dead
+    validated_at REAL NOT NULL,
+    frozen_end TEXT,
+    first_score REAL,
+    first_is_sharpe REAL,
+    first_oos_sharpe REAL,
+    first_dsr REAL,
+    first_metrics TEXT,
+    last_checked REAL,
+    last_verdict TEXT,
+    last_score REAL,
+    fwd_bars INTEGER,
+    fwd_sharpe REAL,
+    died_at REAL,
+    death_cause TEXT,
+    deaths INTEGER DEFAULT 0,
+    revivals INTEGER DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_reg_status ON edge_registry(status);
+-- Cimetière : historique append-only de chaque mort d'edge (un edge peut mourir, revivre, re-mourir).
+CREATE TABLE IF NOT EXISTS graveyard (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    hyp_id TEXT NOT NULL,
+    asset_key TEXT NOT NULL,
+    family TEXT NOT NULL,
+    params TEXT NOT NULL,
+    leader_key TEXT,
+    validated_at REAL,
+    died_at REAL NOT NULL,
+    lifetime_days REAL,
+    cause TEXT NOT NULL,              -- decayed | rejected | rejected_oos | insufficient
+    failed_checks TEXT,               -- critères qui ont lâché (json)
+    first_is_sharpe REAL,
+    first_oos_sharpe REAL,
+    last_is_sharpe REAL,
+    last_oos_sharpe REAL,
+    fwd_bars INTEGER,
+    fwd_sharpe REAL,
+    final_metrics TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_grave_died ON graveyard(died_at);
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -130,6 +179,8 @@ class Store:
         with self.conn:
             self.conn.executescript(SCHEMA)
         self._event_counter = 0
+        self.journal_path = self.data_dir / "edges_journal.jsonl"
+        self.reconcile_registry()
 
     # ------------------------------------------------------------------ utils
     def close(self) -> None:
@@ -243,7 +294,7 @@ class Store:
 
     # ------------------------------------------------------------- hypotheses
     def insert_hypotheses(self, hyps: list[dict], now: float | None = None) -> int:
-        now = now or time.time()
+        now = time.time() if now is None else now
         with self.tx() as c:
             before = c.total_changes
             c.executemany(
@@ -268,7 +319,7 @@ class Store:
 
     def claim_hypotheses(self, n: int, lease_seconds: float, now: float | None = None) -> list[dict]:
         """Réserve atomiquement n hypothèses (pending ou location expirée)."""
-        now = now or time.time()
+        now = time.time() if now is None else now
         with self.tx() as c:
             rows = c.execute(
                 "UPDATE hypotheses SET status='running', lease_until=?, updated_at=? "
@@ -286,8 +337,12 @@ class Store:
         out.sort(key=lambda d: (d["asset_key"], d["created_at"]))
         return out
 
-    def complete_hypothesis(self, hyp_id: str, result: dict, now: float | None = None) -> None:
-        now = now or time.time()
+    def complete_hypothesis(self, hyp_id: str, result: dict, now: float | None = None) -> str | None:
+        """Enregistre le résultat ET met à jour registre/cimetière dans LA MÊME transaction.
+
+        Retourne l'événement de cycle de vie : 'validated', 'died', 'revived' ou None.
+        """
+        now = time.time() if now is None else now
         row = {k: result.get(k) for k in RESULT_COLUMNS}
         row["hyp_id"] = hyp_id
         if isinstance(row.get("metrics"), dict):
@@ -308,11 +363,156 @@ class Store:
                 "UPDATE hypotheses SET status='done', lease_until=NULL, updated_at=?, error=NULL WHERE id=?",
                 (now, hyp_id),
             )
+            event = self._update_registry(c, hyp_id, row, result, now)
+        if event:
+            self._journal(event, hyp_id, now)
+        return event
+
+    # ------------------------------------------------- registre & cimetière
+    def _update_registry(self, c: sqlite3.Connection, hyp_id: str, row: dict, result: dict,
+                         now: float) -> str | None:
+        verdict = row.get("verdict")
+        prev = c.execute("SELECT * FROM edge_registry WHERE hyp_id=?", (hyp_id,)).fetchone()
+        metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
+        if verdict == "validated":
+            if prev is None:
+                h = c.execute("SELECT params, leader_key FROM hypotheses WHERE id=?", (hyp_id,)).fetchone()
+                c.execute(
+                    "INSERT INTO edge_registry(hyp_id, asset_key, family, params, leader_key, status, "
+                    "validated_at, frozen_end, first_score, first_is_sharpe, first_oos_sharpe, first_dsr, "
+                    "first_metrics, last_checked, last_verdict, last_score, fwd_bars, fwd_sharpe) "
+                    "VALUES(?,?,?,?,?,'alive',?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (hyp_id, row["asset_key"], row["family"], h["params"] if h else "{}",
+                     h["leader_key"] if h else None, now, row.get("frozen_end") or row.get("data_end"),
+                     row.get("score"), row.get("is_sharpe"), row.get("oos_sharpe"), row.get("dsr"),
+                     row.get("metrics"), now, verdict, row.get("score"), row.get("fwd_bars"),
+                     row.get("fwd_sharpe")),
+                )
+                return "validated"
+            revived = prev["status"] == "dead"
+            c.execute(
+                "UPDATE edge_registry SET status='alive', last_checked=?, last_verdict=?, last_score=?, "
+                "fwd_bars=?, fwd_sharpe=?, revivals=revivals+? WHERE hyp_id=?",
+                (now, verdict, row.get("score"), row.get("fwd_bars"), row.get("fwd_sharpe"),
+                 1 if revived else 0, hyp_id),
+            )
+            return "revived" if revived else None
+        if prev is None:
+            return None
+        if prev["status"] == "alive":
+            failed = [k for k, ok in (metrics.get("checks") or {}).items() if not ok]
+            c.execute(
+                "UPDATE edge_registry SET status='dead', died_at=?, death_cause=?, deaths=deaths+1, "
+                "last_checked=?, last_verdict=?, last_score=?, fwd_bars=?, fwd_sharpe=? WHERE hyp_id=?",
+                (now, verdict, now, verdict, row.get("score"), row.get("fwd_bars"), row.get("fwd_sharpe"), hyp_id),
+            )
+            c.execute(
+                "INSERT INTO graveyard(hyp_id, asset_key, family, params, leader_key, validated_at, died_at, "
+                "lifetime_days, cause, failed_checks, first_is_sharpe, first_oos_sharpe, last_is_sharpe, "
+                "last_oos_sharpe, fwd_bars, fwd_sharpe, final_metrics) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (hyp_id, prev["asset_key"], prev["family"], prev["params"], prev["leader_key"],
+                 prev["validated_at"], now, (now - prev["validated_at"]) / 86400, verdict, dumps(failed),
+                 prev["first_is_sharpe"], prev["first_oos_sharpe"], row.get("is_sharpe"), row.get("oos_sharpe"),
+                 row.get("fwd_bars"), row.get("fwd_sharpe"), row.get("metrics")),
+            )
+            return "died"
+        c.execute("UPDATE edge_registry SET last_checked=?, last_verdict=?, last_score=?, fwd_bars=?, "
+                  "fwd_sharpe=? WHERE hyp_id=?",
+                  (now, verdict, row.get("score"), row.get("fwd_bars"), row.get("fwd_sharpe"), hyp_id))
+        return None
+
+    def _journal(self, event: str, hyp_id: str, now: float) -> None:
+        """Deuxième copie lisible et append-only (survit même à une perte de la base)."""
+        reg = self.get_registry_entry(hyp_id) or {}
+        reg.pop("first_metrics", None)
+        line = dumps({"ts": now, "event": event, **reg})
+        try:
+            with open(self.journal_path, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+                os.fsync(f.fileno())
+        except OSError:
+            pass  # la base reste la source de vérité
+
+    def reconcile_registry(self) -> int:
+        """Rattrapage au démarrage : tout résultat 'validated' doit figurer au registre
+        (bases créées avant le registre, ou tout écart inattendu)."""
+        with self.tx() as c:
+            n = c.execute(
+                "INSERT OR IGNORE INTO edge_registry(hyp_id, asset_key, family, params, leader_key, status, "
+                "validated_at, frozen_end, first_score, first_is_sharpe, first_oos_sharpe, first_dsr, "
+                "first_metrics, last_checked, last_verdict, last_score, fwd_bars, fwd_sharpe) "
+                "SELECT r.hyp_id, r.asset_key, r.family, COALESCE(h.params, '{}'), h.leader_key, 'alive', "
+                "COALESCE(r.evaluated_at, ?), COALESCE(r.frozen_end, r.data_end), r.score, r.is_sharpe, "
+                "r.oos_sharpe, r.dsr, r.metrics, r.evaluated_at, r.verdict, r.score, r.fwd_bars, r.fwd_sharpe "
+                "FROM results r LEFT JOIN hypotheses h ON h.id=r.hyp_id WHERE r.verdict='validated'",
+                (time.time(),),
+            ).rowcount
+        missing = self.conn.execute(
+            "SELECT COUNT(*) FROM results r LEFT JOIN edge_registry g ON g.hyp_id=r.hyp_id "
+            "WHERE r.verdict='validated' AND g.hyp_id IS NULL").fetchone()[0]
+        if missing:  # ne devrait jamais arriver : on le signale bruyamment
+            raise RuntimeError(f"{missing} edges validés absents du registre après réconciliation")
+        return max(n, 0)
+
+    def _decode(self, rows: list[dict], *keys: str) -> list[dict]:
+        for r in rows:
+            for k in keys:
+                if r.get(k):
+                    r[k] = json.loads(r[k])
+        return rows
+
+    def get_registry_entry(self, hyp_id: str) -> dict | None:
+        rows = self._decode(self._rows("SELECT * FROM edge_registry WHERE hyp_id=?", (hyp_id,)), "params")
+        return rows[0] if rows else None
+
+    def registry(self, status: str | None = None, limit: int = 1000) -> list[dict]:
+        sql = ("SELECT g.*, a.symbol, a.timeframe, a.asset_class FROM edge_registry g "
+               "LEFT JOIN assets a ON a.key=g.asset_key")
+        args: list[Any] = []
+        if status:
+            sql += " WHERE g.status=?"
+            args.append(status)
+        sql += " ORDER BY g.status, COALESCE(g.last_score, g.first_score) DESC LIMIT ?"
+        args.append(limit)
+        rows = self._decode(self._rows(sql, args), "params")
+        for r in rows:
+            r.pop("first_metrics", None)
+        return rows
+
+    def graveyard(self, limit: int = 500) -> list[dict]:
+        rows = self._rows(
+            "SELECT g.*, a.symbol, a.timeframe, a.asset_class FROM graveyard g "
+            "LEFT JOIN assets a ON a.key=g.asset_key ORDER BY g.died_at DESC LIMIT ?", (limit,))
+        rows = self._decode(rows, "params", "failed_checks")
+        for r in rows:
+            r.pop("final_metrics", None)
+        return rows
+
+    def registry_counts(self) -> dict[str, int]:
+        out = {r["status"]: r["n"] for r in self._rows(
+            "SELECT status, COUNT(*) AS n FROM edge_registry GROUP BY status")}
+        out["buried"] = self.conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
+        return out
+
+    def claimable_count(self, now: float | None = None) -> int:
+        now = time.time() if now is None else now
+        return self.conn.execute(
+            "SELECT COUNT(*) FROM hypotheses WHERE (status='pending' AND (lease_until IS NULL OR lease_until < ?)) "
+            "OR (status='running' AND lease_until < ?)", (now, now)).fetchone()[0]
+
+    def activity(self, since: float, bucket_s: int = 300) -> list[dict]:
+        """Évaluations par tranche de temps (pour le graphique d'activité du dashboard)."""
+        return self._rows(
+            "SELECT CAST(evaluated_at / ? AS INTEGER) * ? AS t, COUNT(*) AS n, "
+            "SUM(CASE WHEN verdict='validated' THEN 1 ELSE 0 END) AS validated "
+            "FROM results WHERE evaluated_at >= ? GROUP BY 1 ORDER BY 1",
+            (bucket_s, bucket_s, since))
 
     def fail_hypothesis(self, hyp_id: str, error: str, max_attempts: int, now: float | None = None,
                         retry_delay: float = 60.0) -> str:
         """Échec : remise en file avec délai croissant, ou abandon après max_attempts."""
-        now = now or time.time()
+        now = time.time() if now is None else now
         with self.tx() as c:
             row = c.execute("SELECT attempts FROM hypotheses WHERE id=?", (hyp_id,)).fetchone()
             attempts = (row["attempts"] if row else 0) + 1

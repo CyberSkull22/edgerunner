@@ -99,6 +99,36 @@ def cmd_status(args) -> int:
     return 0
 
 
+def cmd_edges(args) -> int:
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    with Store(cfg.settings.data_dir) as st:
+        rows = st.registry(status=None if args.all else "alive")
+    if not rows:
+        print("Registre vide.")
+    for r in rows:
+        fwd = f"fwd {r['fwd_sharpe']:.2f} ({r['fwd_bars']}b)" if r.get("fwd_bars") else "fwd —"
+        print(f"[{r['status']:5s}] {r['asset_key']:28s} {r['family']:20s} {json.dumps(r['params']):45s} "
+              f"IS {r['first_is_sharpe'] or 0:5.2f}  OOS {r['first_oos_sharpe'] or 0:5.2f}  {fwd}")
+    return 0
+
+
+def cmd_graveyard(args) -> int:
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    with Store(cfg.settings.data_dir) as st:
+        rows = st.graveyard()
+    if not rows:
+        print("Cimetière vide : aucun edge validé n'est encore mort.")
+    for r in rows:
+        died = time.strftime("%Y-%m-%d %H:%M", time.localtime(r["died_at"]))
+        print(f"{died}  {r['asset_key']:28s} {r['family']:20s} {json.dumps(r['params']):45s} "
+              f"cause={r['cause']:12s} vie={r['lifetime_days']:.1f}j  critères lâchés={','.join(r['failed_checks'] or [])}")
+    return 0
+
+
 def cmd_stop(args) -> int:
     from .runner import request_stop_file
 
@@ -139,6 +169,10 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("status", help="État JSON").set_defaults(fn=cmd_status)
     sub.add_parser("stop", help="Demande un arrêt propre").set_defaults(fn=cmd_stop)
+    e = sub.add_parser("edges", help="Registre des edges validés (vivants ; --all pour tous)")
+    e.add_argument("--all", action="store_true")
+    e.set_defaults(fn=cmd_edges)
+    sub.add_parser("graveyard", help="Cimetière des edges morts").set_defaults(fn=cmd_graveyard)
     sub.add_parser("universe", help="Liste l'univers d'actifs").set_defaults(fn=cmd_universe)
 
     args = p.parse_args(argv)
