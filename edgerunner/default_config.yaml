@@ -1,0 +1,120 @@
+# Configuration par défaut d'EdgeRunner.
+# Surcharger avec `edgerunner run --config mon_config.yaml` (fusion profonde ;
+# la clé `universe` est remplacée en entier si fournie).
+
+settings:
+  # Hors OneDrive par défaut : SQLite + synchro cloud = risque de corruption.
+  # Surchargable via la variable d'environnement EDGERUNNER_DATA_DIR.
+  data_dir: "~/.edgerunner"
+  history_start: "2010-01-01"
+  seed: null                      # null = aléatoire à chaque démarrage
+
+  # Fréquence de rafraîchissement des données par timeframe (heures)
+  refresh_hours: {"1d": 12, "4h": 2, "1h": 1}
+  overlap_bars: 5                 # barres re-téléchargées pour corriger la dernière barre partielle
+
+  # Recherche
+  hypotheses_per_cycle: 400
+  max_pending: 2000               # backpressure : on ne génère plus au-delà
+  eval_batch: 1000                # hypothèses évaluées max par cycle
+  claim_chunk: 25                 # taille des lots réservés (petit = arrêt rapide)
+  exploration: 0.35               # part d'exploration uniforme entre familles de signaux
+
+  # Évaluation
+  oos_fraction: 0.30              # derniers 30 % = out-of-sample
+  min_bars: 500
+  revalidate_hours: 24            # ré-évaluation des edges validés (détection de décroissance)
+
+  # Robustesse runtime
+  idle_sleep_seconds: 120
+  lease_seconds: 900
+  max_attempts: 3
+  fetch_retries: 3
+  retry_base_delay: 2.0
+  max_backoff_hours: 6
+
+  # Coûts aller simple (bps de notionnel par unité de turnover)
+  costs_bps:
+    equity: 5
+    equity_etf: 2
+    sector_etf: 3
+    intl_etf: 4
+    bond_etf: 2
+    commodity_future: 3
+    rates_future: 1.5
+    fx: 1
+    index: 2
+    crypto: 10
+    default: 5
+
+  thresholds:
+    min_is_sharpe: 0.6
+    min_oos_sharpe: 0.4
+    min_dsr: 0.95                 # Deflated Sharpe Ratio (corrige le multiple testing)
+    min_trades: 30
+    max_drawdown: 0.45
+    min_consistency: 0.6          # part des sous-périodes IS profitables
+    min_alpha_t: 2.0              # t-stat de l'alpha vs buy & hold (pas juste du beta)
+    decay_min_bars: 60            # barres forward avant de juger une décroissance
+
+sources:
+  yahoo:
+    enabled: true
+    min_interval: 0.4             # secondes entre requêtes (anti rate-limit)
+  ccxt:
+    enabled: true
+    exchange: binance
+    history_start: "2017-08-01"
+    min_interval: 0.2
+
+universe:
+  - group: us_index_etf
+    source: yahoo
+    asset_class: equity_etf
+    timeframes: ["1d"]
+    symbols: [SPY, QQQ, IWM, DIA, MDY, RSP]
+  - group: sector_etf
+    source: yahoo
+    asset_class: sector_etf
+    timeframes: ["1d"]
+    symbols: [XLK, XLF, XLE, XLV, XLY, XLP, XLI, XLU, XLB, XLRE, SMH, XBI, KRE, GDX]
+  - group: intl_etf
+    source: yahoo
+    asset_class: intl_etf
+    timeframes: ["1d"]
+    symbols: [EFA, EEM, EWJ, EWG, EWU, FXI, EWZ, INDA, EWY, EWT, EWA, EWC]
+  - group: us_equity
+    source: yahoo
+    asset_class: equity
+    timeframes: ["1d"]
+    symbols: [AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, JPM, BAC, XOM, CVX, JNJ, PFE, UNH, WMT, KO, PG, HD, CAT, BA, NFLX, AMD, INTC, DIS]
+  - group: bonds
+    source: yahoo
+    asset_class: bond_etf
+    timeframes: ["1d"]
+    symbols: [TLT, IEF, SHY, LQD, HYG, TIP, EMB, BND]
+  - group: commodities
+    source: yahoo
+    asset_class: commodity_future
+    timeframes: ["1d"]
+    symbols: ["GC=F", "SI=F", "HG=F", "PL=F", "CL=F", "BZ=F", "NG=F", "RB=F", "ZC=F", "ZW=F", "ZS=F", "KC=F", "CC=F", "SB=F", "CT=F", "LE=F"]
+  - group: rates
+    source: yahoo
+    asset_class: rates_future
+    timeframes: ["1d"]
+    symbols: ["ZN=F", "ZB=F", "ZF=F"]
+  - group: fx
+    source: yahoo
+    asset_class: fx
+    timeframes: ["1d"]
+    symbols: ["EURUSD=X", "GBPUSD=X", "USDJPY=X", "AUDUSD=X", "USDCHF=X", "USDCAD=X", "NZDUSD=X", "EURJPY=X", "EURGBP=X", "USDMXN=X", "USDZAR=X"]
+  - group: world_index
+    source: yahoo
+    asset_class: index
+    timeframes: ["1d"]
+    symbols: ["^GSPC", "^NDX", "^RUT", "^N225", "^FTSE", "^GDAXI", "^FCHI", "^HSI", "^STOXX50E", "^VIX"]
+  - group: crypto
+    source: ccxt
+    asset_class: crypto
+    timeframes: ["1d", "4h"]
+    symbols: [BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT, ADA/USDT, DOGE/USDT, AVAX/USDT, LINK/USDT, DOT/USDT, LTC/USDT, TRX/USDT]

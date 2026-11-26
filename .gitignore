@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+build/
+dist/
+.coverage
+htmlcov/
+# données locales (si EDGERUNNER_DATA_DIR pointe dans le repo)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.parquet
+*.parquet.tmp
+STOP
+logs/
+.env
+.claude/settings.local.json

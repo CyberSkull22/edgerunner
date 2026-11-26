@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="fr">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EdgeRunner</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+<style>
+:root{--bg:#f6f7f9;--panel:#fff;--ink:#14161a;--muted:#667085;--line:#e4e7ec;--accent:#2f6fec;
+--ok:#12865b;--warn:#b7791f;--bad:#c0392b;--chip:#eef1f5;--mono:ui-monospace,SFMono-Regular,Consolas,monospace}
+@media (prefers-color-scheme:dark){:root{--bg:#0d1014;--panel:#151a21;--ink:#e6e9ee;--muted:#8a94a6;--line:#232a34;
+--accent:#5b8cff;--ok:#2fbf87;--warn:#e0a63a;--bad:#ef5b4c;--chip:#1d242e}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+header{display:flex;align-items:center;gap:12px;padding:14px 20px;border-bottom:1px solid var(--line);background:var(--panel);position:sticky;top:0;z-index:5}
+header h1{font-size:16px;margin:0;font-weight:650;letter-spacing:.2px}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:3px 10px;border-radius:999px;background:var(--chip);font-size:12px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:50%;background:var(--muted)}
+.dot.running{background:var(--ok);box-shadow:0 0 0 3px color-mix(in srgb,var(--ok) 25%,transparent)}
+.dot.stale{background:var(--warn)}.dot.stopped,.dot.never{background:var(--bad)}
+header .sp{flex:1}
+main{padding:16px 20px;max-width:1500px;margin:0 auto;display:grid;gap:16px}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.kpi .l{font-size:12px;color:var(--muted)}.kpi .v{font-size:22px;font-weight:650;font-variant-numeric:tabular-nums;margin-top:2px}
+.kpi .s{font-size:12px;color:var(--muted)}
+.grid{display:grid;grid-template-columns:minmax(0,2.2fr) minmax(0,1fr);gap:16px}
+@media (max-width:1000px){.grid{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.card h2{font-size:13px;margin:0;padding:10px 14px;border-bottom:1px solid var(--line);display:flex;align-items:center;gap:8px;font-weight:600}
+.card h2 .sp{flex:1}
+.scroll{overflow:auto;max-height:520px}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:7px 10px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap;font-size:13px}
+th{position:sticky;top:0;background:var(--panel);color:var(--muted);font-weight:500;cursor:pointer;user-select:none}
+td.n,th.n{text-align:right}
+tbody tr{cursor:pointer}tbody tr:hover{background:var(--chip)}
+tr.sel{background:color-mix(in srgb,var(--accent) 14%,transparent)!important}
+.mono{font-family:var(--mono);font-size:12px}
+.tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;background:var(--chip);color:var(--muted)}
+.v-validated{color:var(--ok)}.v-rejected_oos{color:var(--warn)}.v-decayed{color:var(--bad)}.v-rejected,.v-insufficient{color:var(--muted)}
+.pos{color:var(--ok)}.neg{color:var(--bad)}
+select,button{background:var(--chip);color:var(--ink);border:1px solid var(--line);border-radius:6px;padding:4px 8px;font:inherit;font-size:12px}
+#detail{display:none}#detail.on{display:block}
+.dgrid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,1fr);gap:0}
+@media (max-width:900px){.dgrid{grid-template-columns:1fr}}
+.chartbox{padding:12px;height:340px}
+.mlist{padding:10px 14px;display:grid;grid-template-columns:auto auto;gap:4px 14px;font-size:13px;align-content:start}
+.mlist .k{color:var(--muted)}.mlist .v{text-align:right;font-variant-numeric:tabular-nums}
+.bar{height:6px;background:var(--chip);border-radius:3px;overflow:hidden;min-width:60px}.bar>i{display:block;height:100%;background:var(--accent)}
+.ev{font-size:12px}.ev td{white-space:normal}.lvl-error{color:var(--bad)}.lvl-warning{color:var(--warn)}
+.empty{padding:24px;color:var(--muted);text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <h1>EdgeRunner</h1>
+  <span class="pill"><span class="dot" id="dot"></span><span id="runner">…</span></span>
+  <span class="sp"></span>
+  <span class="pill" id="updated">—</span>
+</header>
+<main>
+  <section class="kpis" id="kpis"></section>
+
+  <section class="card" id="detail">
+    <h2><span id="dtitle">Détail</span><span class="sp"></span><button onclick="closeDetail()">Fermer</button></h2>
+    <div class="dgrid">
+      <div class="chartbox"><canvas id="chart"></canvas></div>
+      <div class="mlist" id="dmetrics"></div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card">
+      <h2>Edges
+        <span class="sp"></span>
+        <select id="fverdict">
+          <option value="validated">validés</option>
+          <option value="rejected_oos">échec OOS</option>
+          <option value="decayed">décroissance</option>
+          <option value="">tous</option>
+        </select>
+        <select id="fclass"><option value="">toutes classes</option></select>
+      </h2>
+      <div class="scroll"><table id="edges"><thead><tr>
+        <th data-k="symbol">Actif</th><th data-k="family">Famille</th><th>Paramètres</th>
+        <th class="n" data-k="score">Score</th><th class="n" data-k="is_sharpe">SR IS</th>
+        <th class="n" data-k="oos_sharpe">SR OOS</th><th class="n" data-k="fwd_sharpe">SR fwd</th>
+        <th class="n" data-k="dsr">DSR</th><th class="n" data-k="alpha_t">α t</th>
+        <th class="n" data-k="n_trades">Trades</th><th class="n" data-k="max_dd">MaxDD</th>
+      </tr></thead><tbody></tbody></table></div>
+    </div>
+    <div style="display:grid;gap:16px;align-content:start">
+      <div class="card"><h2>Familles de signaux</h2><div class="scroll" style="max-height:260px">
+        <table id="fams"><thead><tr><th>Famille</th><th class="n">Testées</th><th class="n">Validées</th><th>Taux</th></tr></thead><tbody></tbody></table></div></div>
+      <div class="card"><h2>Classes d'actifs</h2><div class="scroll" style="max-height:230px">
+        <table id="classes"><thead><tr><th>Classe</th><th class="n">Testées</th><th class="n">Validées</th></tr></thead><tbody></tbody></table></div></div>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card"><h2>Journal</h2><div class="scroll" style="max-height:300px"><table class="ev" id="events"><tbody></tbody></table></div></div>
+    <div class="card"><h2>Santé des données <span class="sp"></span><span class="tag" id="failing"></span></h2>
+      <div class="scroll" style="max-height:300px"><table id="assets"><thead><tr><th>Série</th><th class="n">Barres</th><th>Dernière</th><th>État</th></tr></thead><tbody></tbody></table></div></div>
+  </section>
+</main>
+<script>
+const $ = s => document.querySelector(s);
+const esc = v => String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const f2 = v => v == null || !isFinite(v) ? "—" : Number(v).toFixed(2);
+const pct = v => v == null || !isFinite(v) ? "—" : (100 * v).toFixed(1) + "%";
+const int = v => v == null ? "—" : Number(v).toLocaleString("fr-FR");
+const sgn = v => v == null ? "" : v >= 0 ? "pos" : "neg";
+const ago = s => s == null ? "—" : s < 90 ? Math.round(s) + " s" : s < 5400 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h";
+const params = p => Object.entries(p || {}).map(([k, v]) => `${k}=${v}`).join(" ");
+let edges = [], sortK = "score", sortDir = -1, selected = null, chart = null;
+
+async function j(u){ const r = await fetch(u); if(!r.ok) throw new Error(u + " " + r.status); return r.json(); }
+
+function kpi(l, v, s=""){ return `<div class="kpi"><div class="l">${l}</div><div class="v">${v}</div><div class="s">${s}</div></div>`; }
+
+async function loadSummary(){
+  const s = await j("/api/summary");
+  const r = s.runner || {};
+  $("#dot").className = "dot " + (r.state || "never");
+  const labels = {running:"en cours", stale:"bloqué ?", stopped:"arrêté", never:"jamais lancé"};
+  $("#runner").textContent = `${labels[r.state] || r.state} · ${r.stage || "—"} · cycle ${r.cycles ?? 0} · ❤ ${ago(r.age_s)}`;
+  const h = s.hypotheses || {}, v = s.verdicts || {};
+  const tested = Object.values(v).reduce((a, b) => a + b, 0);
+  const lc = s.last_cycle || {};
+  $("#kpis").innerHTML =
+    kpi("Edges validés", int(v.validated || 0), `${int(v.decayed || 0)} en décroissance`) +
+    kpi("Hypothèses testées", int(tested), `${int(h.pending || 0)} en file · ${int(h.error || 0)} erreurs`) +
+    kpi("Taux de validation", tested ? (100 * (v.validated || 0) / tested).toFixed(2) + "%" : "—", `${int(v.rejected_oos || 0)} échouent en OOS`) +
+    kpi("Séries suivies", int(s.assets.with_data) + " / " + int(s.assets.total), `${int(s.assets.bars)} barres`) +
+    kpi("Dernier cycle", lc.duration_s != null ? lc.duration_s.toFixed(1) + " s" : "—",
+        lc.evaluate ? `${int(lc.evaluate.evaluated)} évaluées` : "");
+  $("#failing").textContent = s.assets.failing ? `${s.assets.failing} en échec` : "OK";
+  $("#updated").textContent = "maj " + new Date().toLocaleTimeString("fr-FR");
+}
+
+async function loadEdges(){
+  const q = new URLSearchParams({verdict: $("#fverdict").value, asset_class: $("#fclass").value, limit: 500});
+  edges = await j("/api/edges?" + q);
+  renderEdges();
+}
+function renderEdges(){
+  const rows = [...edges].sort((a, b) => {
+    const x = a[sortK], y = b[sortK];
+    if (x == null) return 1; if (y == null) return -1;
+    return (x > y ? 1 : x < y ? -1 : 0) * sortDir;
+  });
+  $("#edges tbody").innerHTML = rows.length ? rows.map(e => `
+    <tr data-id="${esc(e.id)}" class="${e.id === selected ? "sel" : ""}">
+      <td><b>${esc(e.symbol || e.asset_key)}</b> <span class="tag">${esc(e.timeframe || "")}</span> <span class="tag">${esc(e.asset_class || "")}</span></td>
+      <td class="v-${esc(e.verdict)}">${esc(e.family)}</td>
+      <td class="mono">${esc(params(e.params))}${e.leader_key ? " ← " + esc(e.leader_key.split(":")[1]) : ""}</td>
+      <td class="n"><b>${f2(e.score)}</b></td><td class="n ${sgn(e.is_sharpe)}">${f2(e.is_sharpe)}</td>
+      <td class="n ${sgn(e.oos_sharpe)}">${f2(e.oos_sharpe)}</td>
+      <td class="n ${sgn(e.fwd_sharpe)}">${e.fwd_bars ? f2(e.fwd_sharpe) : "—"}</td>
+      <td class="n">${f2(e.dsr)}</td><td class="n">${f2(e.alpha_t)}</td>
+      <td class="n">${int(e.n_trades)}</td><td class="n">${pct(e.max_dd)}</td>
+    </tr>`).join("") : `<tr><td colspan="11" class="empty">Aucun edge pour ce filtre (pour l'instant).</td></tr>`;
+}
+
+async function loadSide(){
+  const [fams, classes, events, assets] = await Promise.all([j("/api/families"), j("/api/classes"), j("/api/events?limit=80"), j("/api/assets")]);
+  const maxRate = Math.max(1e-9, ...fams.map(f => f.validated / Math.max(1, f.tested)));
+  $("#fams tbody").innerHTML = fams.map(f => {
+    const r = f.validated / Math.max(1, f.tested);
+    return `<tr><td>${esc(f.family)}</td><td class="n">${int(f.tested)}</td><td class="n">${int(f.validated)}</td>
+      <td><div class="bar"><i style="width:${(100 * r / maxRate).toFixed(0)}%"></i></div></td></tr>`;
+  }).join("") || `<tr><td colspan="4" class="empty">—</td></tr>`;
+  $("#classes tbody").innerHTML = classes.map(c => `<tr><td>${esc(c.asset_class)}</td><td class="n">${int(c.tested)}</td><td class="n">${int(c.validated)}</td></tr>`).join("") || `<tr><td colspan="3" class="empty">—</td></tr>`;
+  const opts = new Set(assets.map(a => a.asset_class));
+  const cur = $("#fclass").value;
+  $("#fclass").innerHTML = `<option value="">toutes classes</option>` + [...opts].sort().map(c => `<option ${c === cur ? "selected" : ""}>${esc(c)}</option>`).join("");
+  $("#events tbody").innerHTML = events.map(e => `<tr><td class="mono" style="color:var(--muted)">${new Date(e.ts * 1000).toLocaleString("fr-FR")}</td>
+    <td class="lvl-${esc(e.level)}">${esc(e.stage)}</td><td>${esc(e.message)}</td></tr>`).join("") || `<tr><td class="empty">Aucun événement</td></tr>`;
+  $("#assets tbody").innerHTML = assets.map(a => `<tr><td>${esc(a.symbol)} <span class="tag">${esc(a.timeframe)}</span></td>
+    <td class="n">${int(a.n_bars)}</td><td class="mono">${esc((a.last_bar || "—").slice(0, 16).replace("T", " "))}</td>
+    <td class="${a.last_error ? "neg" : "pos"}" title="${esc(a.last_error || "")}">${a.last_error ? "échec ×" + a.fail_count : "ok"}</td></tr>`).join("");
+}
+
+async function openDetail(id){
+  selected = id; renderEdges();
+  const d = await j("/api/edge/" + encodeURIComponent(id));
+  const r = d.result, h = d.hypothesis, m = r.metrics || {}, is = m.is || {}, oos = m.oos || {}, fwd = m.forward || {};
+  $("#detail").classList.add("on");
+  $("#dtitle").textContent = `${h.asset_key} · ${h.family} · ${params(h.params)}${h.leader_key ? " ← " + h.leader_key : ""}`;
+  const rows = [
+    ["Verdict", `<span class="v-${esc(r.verdict)}">${esc(r.verdict)}</span>`], ["Score", f2(r.score)],
+    ["Sharpe IS / OOS", `${f2(is.sharpe)} / ${f2(oos.sharpe)}`], ["Sharpe forward", fwd.fwd_bars ? `${f2(fwd.fwd_sharpe)} (${fwd.fwd_bars} barres)` : "—"],
+    ["Deflated Sharpe", f2(m.dsr)], ["PSR (1 essai)", f2(m.psr)], ["Essais sur l'actif", int(m.n_trials)],
+    ["α t-stat vs B&H", f2(m.alpha_t)], ["Sharpe B&H (IS)", f2(m.bh_is_sharpe)], ["Cohérence sous-périodes", pct(m.consistency)],
+    ["Rend. annuel IS / OOS", `${pct(is.ann_return)} / ${pct(oos.ann_return)}`], ["Vol annuelle IS", pct(is.ann_vol)],
+    ["MaxDD IS / OOS", `${pct(is.max_dd)} / ${pct(oos.max_dd)}`], ["Trades IS / OOS", `${int(is.n_trades)} / ${int(oos.n_trades)}`],
+    ["Exposition", pct(is.exposure)], ["Hit rate", pct(is.hit_rate)], ["Profit factor", f2(is.profit_factor)],
+    ["Données jusqu'au", esc((r.data_end || "").slice(0, 10))], ["Validé (figé) au", esc((r.frozen_end || "—").slice(0, 10))],
+  ];
+  $("#dmetrics").innerHTML = rows.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
+  drawChart(d.curve);
+  $("#detail").scrollIntoView({behavior: "smooth", block: "start"});
+}
+function closeDetail(){ $("#detail").classList.remove("on"); selected = null; renderEdges(); }
+
+function drawChart(c){
+  if (chart) chart.destroy();
+  if (!c) return;
+  const css = getComputedStyle(document.documentElement);
+  const col = n => css.getPropertyValue(n).trim();
+  const split = c.split_ts, frozen = c.frozen_end;
+  const zone = t => frozen && t > frozen ? "fwd" : split && t >= split ? "oos" : "is";
+  const shade = {id: "shade", beforeDraw(ch){
+    const {ctx, chartArea: a, scales: {x}} = ch; if (!a) return;
+    const paint = (from, color) => { const i = c.t.findIndex(t => t >= from); if (i < 0) return;
+      const px = x.getPixelForValue(i); ctx.save(); ctx.fillStyle = color; ctx.fillRect(px, a.top, a.right - px, a.bottom - a.top); ctx.restore(); };
+    if (split) paint(split, "rgba(128,128,128,.10)");
+    if (frozen) paint(frozen, "rgba(47,191,135,.12)");
+  }};
+  chart = new Chart($("#chart"), {
+    type: "line",
+    data: {labels: c.t.map(t => t.slice(0, 10)), datasets: [
+      {label: "Stratégie", data: c.strategy, borderColor: col("--accent"), borderWidth: 1.6, pointRadius: 0, tension: 0},
+      {label: "Buy & hold", data: c.buy_hold, borderColor: col("--muted"), borderWidth: 1, pointRadius: 0, borderDash: [4, 3]},
+    ]},
+    options: {responsive: true, maintainAspectRatio: false, animation: false, interaction: {mode: "index", intersect: false},
+      scales: {y: {type: "logarithmic", grid: {color: col("--line")}, ticks: {color: col("--muted")}},
+               x: {grid: {display: false}, ticks: {color: col("--muted"), maxTicksLimit: 8}}},
+      plugins: {legend: {labels: {color: col("--ink"), boxWidth: 12}},
+        tooltip: {callbacks: {footer: items => ({is: "In-sample", oos: "Out-of-sample", fwd: "Forward (après validation)"})[zone(c.t[items[0].dataIndex])]}}}},
+    plugins: [shade],
+  });
+}
+
+$("#edges thead").addEventListener("click", e => {
+  const k = e.target.dataset.k; if (!k) return;
+  sortDir = sortK === k ? -sortDir : -1; sortK = k; renderEdges();
+});
+$("#edges tbody").addEventListener("click", e => { const tr = e.target.closest("tr[data-id]"); if (tr) openDetail(tr.dataset.id); });
+$("#fverdict").addEventListener("change", loadEdges);
+$("#fclass").addEventListener("change", loadEdges);
+
+async function refresh(){
+  try { await Promise.all([loadSummary(), loadEdges(), loadSide()]); }
+  catch (e) { $("#updated").textContent = "erreur: " + e.message; }
+}
+refresh();
+setInterval(refresh, 15000);
+</script>
+</body>
+</html>

@@ -1,0 +1,137 @@
+"""Dashboard : API JSON (FastAPI) + une page HTML statique."""
+
+from __future__ import annotations
+
+import threading
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from fastapi import FastAPI, HTTPException, Query
+from fastapi.responses import FileResponse
+
+from ..backtest import run_backtest
+from ..processing import DatasetCache
+from ..signals import generate_signal
+from ..storage import Store, _clean_json
+
+STATIC = Path(__file__).with_name("static")
+MAX_POINTS = 1500
+
+
+def _downsample(s: pd.Series, n: int = MAX_POINTS) -> pd.Series:
+    if len(s) <= n:
+        return s
+    idx = np.unique(np.linspace(0, len(s) - 1, n).astype(int))
+    return s.iloc[idx]
+
+
+def create_app(data_dir: str | Path, cost_lookup: dict | None = None) -> FastAPI:
+    data_dir = Path(data_dir)
+    app = FastAPI(title="EdgeRunner", docs_url="/api/docs")
+    local = threading.local()  # une connexion SQLite par thread du serveur
+
+    def store() -> Store:
+        if getattr(local, "store", None) is None:
+            local.store = Store(data_dir)
+            local.cache = DatasetCache(local.store, maxsize=8)
+        return local.store
+
+    @app.get("/", include_in_schema=False)
+    def index():
+        return FileResponse(STATIC / "index.html")
+
+    @app.get("/api/summary")
+    def summary():
+        st = store()
+        hb = st.get_kv("runner") or {}
+        now = time.time()
+        age = now - hb["ts"] if hb.get("ts") else None
+        state = hb.get("state", "never")
+        if state == "running" and age is not None and age > 900:
+            state = "stale"
+        assets = st.list_assets()
+        return _clean_json({
+            "now": now,
+            "runner": {**hb, "state": state, "age_s": age},
+            "hypotheses": st.hypothesis_counts(),
+            "verdicts": st.verdict_counts(),
+            "assets": {
+                "total": len(assets),
+                "with_data": sum(1 for a in assets if (a.get("n_bars") or 0) > 0),
+                "failing": sum(1 for a in assets if a.get("last_error")),
+                "bars": sum(int(a.get("n_bars") or 0) for a in assets),
+            },
+            "last_cycle": st.get_kv("last_cycle"),
+        })
+
+    @app.get("/api/edges")
+    def edges(verdict: str | None = Query("validated"), asset_class: str | None = None,
+              limit: int = Query(200, ge=1, le=2000)):
+        rows = store().top_results(verdict=verdict or None, asset_class=asset_class or None, limit=limit)
+        out = []
+        for r in rows:
+            m = r.get("metrics") or {}
+            out.append({
+                "id": r["hyp_id"], "asset_key": r["asset_key"], "symbol": r.get("symbol"),
+                "timeframe": r.get("timeframe"), "asset_class": r.get("asset_class"),
+                "family": r["family"], "params": r["params"], "leader_key": r.get("leader_key"),
+                "verdict": r["verdict"], "score": r["score"], "is_sharpe": r["is_sharpe"],
+                "oos_sharpe": r["oos_sharpe"], "fwd_sharpe": r.get("fwd_sharpe"),
+                "fwd_bars": r.get("fwd_bars"), "dsr": r["dsr"], "n_trades": r["n_trades"],
+                "max_dd": r["max_dd"], "alpha_t": m.get("alpha_t"),
+                "consistency": m.get("consistency"), "evaluated_at": r["evaluated_at"],
+            })
+        return _clean_json(out)
+
+    @app.get("/api/edge/{hyp_id}")
+    def edge_detail(hyp_id: str):
+        st = store()
+        res = st.get_result(hyp_id)
+        hyp = st.get_hypothesis(hyp_id)
+        if not res or not hyp:
+            raise HTTPException(404, "hypothèse inconnue")
+        cache: DatasetCache = local.cache
+        ds = cache.get(hyp["asset_key"])
+        curve = None
+        if ds is not None and len(ds) > 10:
+            leader = None
+            if hyp.get("leader_key"):
+                lds = cache.get(hyp["leader_key"])
+                leader = lds.df if lds is not None else None
+            asset = st.get_asset(hyp["asset_key"]) or {}
+            cost = (cost_lookup or {}).get(asset.get("asset_class"), 0.0)
+            sig = generate_signal(hyp["family"], ds.df, hyp["params"], leader=leader)
+            bt = run_backtest(ds.close, sig, cost)
+            eq = _downsample(bt.equity)
+            bh = (1 + bt.asset_returns).cumprod().reindex(eq.index)
+            curve = {
+                "t": [t.isoformat() for t in eq.index],
+                "strategy": eq.round(5).tolist(),
+                "buy_hold": bh.round(5).tolist(),
+                "split_ts": res["metrics"].get("split_ts"),
+                "frozen_end": res.get("frozen_end"),
+            }
+        return _clean_json({"hypothesis": hyp, "result": res, "curve": curve})
+
+    @app.get("/api/families")
+    def families():
+        return _clean_json(store().family_stats())
+
+    @app.get("/api/classes")
+    def classes():
+        return _clean_json(store().class_stats())
+
+    @app.get("/api/assets")
+    def assets():
+        rows = store().list_assets()
+        for r in rows:
+            r.pop("quality", None)
+        return _clean_json(rows)
+
+    @app.get("/api/events")
+    def events(limit: int = Query(80, ge=1, le=1000)):
+        return _clean_json(store().recent_events(limit))
+
+    return app

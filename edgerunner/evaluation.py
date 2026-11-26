@@ -1,0 +1,248 @@
+"""Stage 5 — Edge evaluation.
+
+Garde-fous statistiques contre les faux positifs :
+1. Split in-sample / out-of-sample (les derniers `oos_fraction` ne servent qu'à valider).
+2. Deflated Sharpe Ratio (Bailey & López de Prado, 2014) : corrige le Sharpe IS
+   pour le nombre d'essais déjà effectués sur l'actif (multiple testing) et la
+   non-normalité des rendements.
+3. t-stat de l'alpha vs buy & hold : un edge ne doit pas être juste du beta.
+4. Cohérence sous-périodes : l'edge doit être profitable sur la majorité des
+   sous-périodes IS, pas sur un seul épisode.
+5. Forward test : après validation, la fenêtre est figée (`frozen_end`) et les
+   données arrivées ensuite constituent un OOS vraiment vierge (détection de décroissance).
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+import pandas as pd
+from scipy import stats
+
+from .backtest import BacktestResult
+from .config import Thresholds
+
+EULER_GAMMA = 0.5772156649015329
+
+VERDICTS = ("validated", "rejected_oos", "rejected", "insufficient", "decayed")
+
+
+def sharpe_pp(r: pd.Series | np.ndarray) -> float:
+    """Sharpe par période (non annualisé)."""
+    r = np.asarray(r, dtype=float)
+    if len(r) < 2:
+        return 0.0
+    sd = r.std(ddof=1)
+    if not np.isfinite(sd) or sd < 1e-12:
+        return 0.0
+    return float(r.mean() / sd)
+
+
+def ann_sharpe(r, ppy: float) -> float:
+    return sharpe_pp(r) * math.sqrt(ppy)
+
+
+def max_drawdown(r: pd.Series | np.ndarray) -> float:
+    r = np.asarray(r, dtype=float)
+    if len(r) == 0:
+        return 0.0
+    eq = np.cumprod(1 + r)
+    peak = np.maximum.accumulate(np.r_[1.0, eq])[1:]
+    return float(np.max(1 - eq / peak))
+
+
+def ann_return(r, ppy: float) -> float:
+    r = np.asarray(r, dtype=float)
+    if len(r) == 0:
+        return 0.0
+    total = float(np.prod(1 + r))
+    if total <= 0:
+        return -1.0
+    return total ** (ppy / len(r)) - 1
+
+
+def probabilistic_sharpe(sr: float, n: int, skew: float, kurt: float, sr_benchmark: float = 0.0) -> float:
+    """PSR : P(vrai Sharpe > benchmark). sr par période, kurt non-excédentaire (normale = 3)."""
+    if n < 3:
+        return 0.0
+    denom = 1 - skew * sr + (kurt - 1) / 4.0 * sr ** 2
+    if not np.isfinite(denom) or denom <= 1e-12:
+        denom = 1e-12
+    z = (sr - sr_benchmark) * math.sqrt(n - 1) / math.sqrt(denom)
+    return float(stats.norm.cdf(z))
+
+
+def expected_max_sharpe(n_trials: int, var_trials: float) -> float:
+    """Sharpe maximal attendu sous H0 après n_trials essais indépendants."""
+    if n_trials <= 1 or var_trials <= 0:
+        return 0.0
+    a = stats.norm.ppf(1 - 1.0 / n_trials)
+    b = stats.norm.ppf(1 - 1.0 / (n_trials * math.e))
+    return float(math.sqrt(var_trials) * ((1 - EULER_GAMMA) * a + EULER_GAMMA * b))
+
+
+def deflated_sharpe(r, n_trials: int, var_trials: float) -> float:
+    r = np.asarray(r, dtype=float)
+    if len(r) < 3 or np.std(r) < 1e-12:
+        return 0.0
+    sr = sharpe_pp(r)
+    sk = float(stats.skew(r, bias=False))
+    ku = float(stats.kurtosis(r, fisher=False, bias=False))
+    if not np.isfinite(sk):
+        sk = 0.0
+    if not np.isfinite(ku):
+        ku = 3.0
+    return probabilistic_sharpe(sr, len(r), sk, ku, expected_max_sharpe(n_trials, var_trials))
+
+
+def alpha_tstat(strat: np.ndarray, asset: np.ndarray) -> float:
+    """t-stat de l'intercept de strat = a + b * asset (OLS)."""
+    y = np.asarray(strat, float)
+    x = np.asarray(asset, float)
+    n = len(y)
+    if n < 10 or np.std(y) < 1e-12:
+        return 0.0
+    X = np.column_stack([np.ones(n), x])
+    try:
+        beta, *_ = np.linalg.lstsq(X, y, rcond=None)
+    except np.linalg.LinAlgError:
+        return 0.0
+    resid = y - X @ beta
+    s2 = resid @ resid / max(n - 2, 1)
+    try:
+        cov = s2 * np.linalg.inv(X.T @ X)
+    except np.linalg.LinAlgError:
+        return 0.0
+    se = math.sqrt(max(cov[0, 0], 1e-30))
+    return float(beta[0] / se)
+
+
+def subperiod_consistency(r: np.ndarray, pos: np.ndarray, k: int = 4) -> float:
+    """Part des sous-périodes (avec exposition) dont le rendement moyen est > 0."""
+    r = np.asarray(r, float)
+    pos = np.asarray(pos, float)
+    if len(r) < k * 10:
+        return 0.0
+    chunks = np.array_split(np.arange(len(r)), k)
+    active = [c for c in chunks if np.any(np.abs(pos[c]) > 0)]
+    if not active:
+        return 0.0
+    return float(np.mean([r[c].mean() > 0 for c in active]))
+
+
+def null_trial_variance(n_obs: int) -> float:
+    """Variance du Sharpe par période sous H0 (aucun edge) : ~1/T."""
+    return 1.0 / max(n_obs, 2)
+
+
+def robust_trial_variance(trial_srs, n_obs: int, min_trials: int = 10) -> float:
+    """Variance des Sharpe entre essais, estimée de façon robuste (MAD).
+
+    La variance empirique classique est gonflée par les vrais edges et par les
+    stratégies symétriques (long/short et leur inverse), ce qui rend le DSR
+    aveugle précisément quand un edge existe. La MAD capte la dispersion du
+    bruit ; on la borne par la variance sous H0.
+    """
+    floor = null_trial_variance(n_obs)
+    x = np.asarray([v for v in (trial_srs if trial_srs is not None else []) if v is not None], float)
+    x = x[np.isfinite(x)]
+    if len(x) < min_trials:
+        return floor
+    mad = float(np.median(np.abs(x - np.median(x)))) * 1.4826
+    return max(mad ** 2, floor)
+
+
+def segment_metrics(r: np.ndarray, pos: np.ndarray, turnover: np.ndarray, ppy: float) -> dict:
+    trades = int((turnover > 1e-12).sum())
+    active = r[np.abs(pos) > 0]
+    gains, losses = active[active > 0].sum(), -active[active < 0].sum()
+    return {
+        "sharpe": ann_sharpe(r, ppy),
+        "sr_pp": sharpe_pp(r),
+        "ann_return": ann_return(r, ppy),
+        "ann_vol": float(np.std(r, ddof=1) * math.sqrt(ppy)) if len(r) > 1 else 0.0,
+        "max_dd": max_drawdown(r),
+        "n_trades": trades,
+        "exposure": float(np.mean(np.abs(pos) > 0)) if len(pos) else 0.0,
+        "hit_rate": float((active > 0).mean()) if len(active) else 0.0,
+        "profit_factor": float(gains / losses) if losses > 0 else (float("inf") if gains > 0 else 0.0),
+        "n_bars": int(len(r)),
+    }
+
+
+@dataclass
+class Evaluation:
+    verdict: str
+    score: float
+    metrics: dict = field(default_factory=dict)
+    split_ts: pd.Timestamp | None = None
+
+
+def evaluate(bt: BacktestResult, ppy: float, n_trials: int, var_trials: float | None,
+             th: Thresholds, oos_fraction: float = 0.3, min_bars: int = 500) -> Evaluation:
+    """var_trials : variance (par période) des Sharpe entre essais ; None = variance sous H0."""
+    r = bt.returns.to_numpy()
+    pos = bt.positions.to_numpy()
+    to = bt.turnover.to_numpy()
+    a = bt.asset_returns.to_numpy()
+    n = len(r)
+    if n < min_bars:
+        return Evaluation("insufficient", 0.0, {"reason": f"{n} barres < {min_bars}", "n_bars": n})
+
+    split = int(n * (1 - oos_fraction))
+    is_m = segment_metrics(r[:split], pos[:split], to[:split], ppy)
+    oos_m = segment_metrics(r[split:], pos[split:], to[split:], ppy)
+    var = var_trials if (var_trials is not None and var_trials > 0) else null_trial_variance(split)
+    dsr = deflated_sharpe(r[:split], max(n_trials, 1), var)
+    psr = deflated_sharpe(r[:split], 1, var)
+    alpha_t = alpha_tstat(r[:split], a[:split])
+    consistency = subperiod_consistency(r[:split], pos[:split])
+    bh_sharpe = ann_sharpe(a[:split], ppy)
+
+    metrics = {
+        "is": is_m, "oos": oos_m, "dsr": dsr, "psr": psr, "alpha_t": alpha_t,
+        "consistency": consistency, "n_trials": int(n_trials), "var_trials": var,
+        "bh_is_sharpe": bh_sharpe, "ppy": ppy, "split_index": split,
+        "split_ts": bt.returns.index[split].isoformat() if split < n else None,
+    }
+
+    checks = {
+        "trades": is_m["n_trades"] >= th.min_trades,
+        "is_sharpe": is_m["sharpe"] >= th.min_is_sharpe,
+        "dsr": dsr >= th.min_dsr,
+        "alpha": alpha_t >= th.min_alpha_t,
+        "consistency": consistency >= th.min_consistency,
+        "drawdown": is_m["max_dd"] <= th.max_drawdown,
+    }
+    metrics["checks"] = checks
+    if not checks["trades"]:
+        verdict = "insufficient"
+    elif all(checks.values()):
+        oos_ok = oos_m["sharpe"] >= th.min_oos_sharpe and oos_m["n_trades"] >= max(3, th.min_trades // 5)
+        metrics["checks"]["oos"] = oos_ok
+        verdict = "validated" if oos_ok else "rejected_oos"
+    else:
+        verdict = "rejected"
+
+    score = 0.0
+    if verdict in ("validated", "rejected_oos"):
+        score = max(0.0, min(is_m["sharpe"], oos_m["sharpe"])) * dsr * consistency
+    elif verdict == "rejected":
+        score = max(0.0, is_m["sharpe"]) * dsr * consistency * 0.1
+    split_ts = bt.returns.index[split] if split < n else None
+    return Evaluation(verdict, float(score), metrics, split_ts)
+
+
+def forward_metrics(bt: BacktestResult, frozen_end: pd.Timestamp, ppy: float) -> dict:
+    """Performance sur les barres arrivées après la validation (OOS vierge)."""
+    mask = bt.returns.index > frozen_end
+    r = bt.returns[mask].to_numpy()
+    if len(r) == 0:
+        return {"fwd_bars": 0, "fwd_sharpe": None, "fwd_return": 0.0}
+    return {
+        "fwd_bars": int(len(r)),
+        "fwd_sharpe": ann_sharpe(r, ppy) if len(r) > 5 else None,
+        "fwd_return": float(np.prod(1 + r) - 1),
+    }

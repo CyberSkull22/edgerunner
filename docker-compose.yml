@@ -1,0 +1,11 @@
+# Déploiement 24/7 sur un VPS : `docker compose up -d`
+# (stop_grace_period laisse au runner le temps de finir l'unité en cours sur SIGTERM)
+services:
+  edgerunner:
+    build: .
+    restart: unless-stopped
+    stop_grace_period: 60s
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8050:8050"   # exposé en local uniquement ; passer par un tunnel SSH
