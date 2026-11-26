@@ -181,7 +181,7 @@ class Pipeline:
         t0 = self.clock()
         out: dict = {"started_at": t0}
         self.heartbeat("collect")
-        out["collect"] = self.collector.collect(self.config.assets, should_stop)
+        out["collect"] = self.collector.collect(self.config.assets, should_stop, on_progress=self.heartbeat)
         if should_stop():
             return out
 

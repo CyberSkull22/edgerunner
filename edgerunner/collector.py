@@ -297,7 +297,8 @@ class Collector:
         )
         return len(merged) - n_before
 
-    def collect(self, specs: list[AssetSpec], should_stop: Callable[[], bool] = lambda: False) -> dict:
+    def collect(self, specs: list[AssetSpec], should_stop: Callable[[], bool] = lambda: False,
+                on_progress: Callable[[str], None] | None = None) -> dict:
         stats = {"due": 0, "ok": 0, "failed": 0, "new_bars": 0, "skipped": 0}
         for spec in specs:
             self.store.upsert_asset(spec)
@@ -311,6 +312,8 @@ class Collector:
                 stats["skipped"] += 1
                 continue
             stats["due"] += 1
+            if on_progress:
+                on_progress(f"collect {stats['due']}: {spec.key}")
             try:
                 stats["new_bars"] += self.collect_one(spec)
                 stats["ok"] += 1

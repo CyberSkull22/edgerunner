@@ -16,6 +16,15 @@ def test_runs_n_cycles_and_marks_stopped(make_pipeline):
     assert any("démarré" in m for m in msgs) and any("arrêté" in m for m in msgs)
 
 
+def test_heartbeat_updates_during_collection(make_pipeline):
+    """Une collecte initiale longue ne doit pas faire passer le runner pour bloqué."""
+    p = make_pipeline()
+    stages = []
+    p.heartbeat = stages.append
+    p.run_cycle()
+    assert sum(s.startswith("collect ") for s in stages) == 5
+
+
 def test_stop_file_stops_loop(make_pipeline):
     p = make_pipeline()
     r = Runner(p, sleep=lambda s: request_stop_file(p.store.data_dir))
