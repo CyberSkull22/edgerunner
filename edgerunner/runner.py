@@ -27,6 +27,42 @@ class AlreadyRunningError(RuntimeError):
     pass
 
 
+def pid_alive(pid) -> bool:
+    """Le process `pid` existe-t-il encore ? En cas de doute, répond True (prudence)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # NB : os.kill(pid, 0) TERMINE le process sous Windows — on passe par l'API Win32.
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED : existe mais protégé
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
 class Runner:
     def __init__(self, pipeline: Pipeline, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep, stale_after: float | None = None):
@@ -62,7 +98,8 @@ class Runner:
         hb = self.store.get_kv(RUNNER_KEY)
         now = self.clock()
         if (hb and hb.get("state") == "running" and hb.get("pid") != os.getpid()
-                and now - float(hb.get("ts", 0)) < self.stale_after):
+                and now - float(hb.get("ts", 0)) < self.stale_after
+                and pid_alive(hb.get("pid"))):  # runner tué (kill, reboot) : pas besoin d'attendre
             raise AlreadyRunningError(
                 f"Un runner (pid {hb.get('pid')}) est actif (heartbeat il y a {now - hb['ts']:.0f}s). "
                 f"Utilisez `edgerunner stop` ou attendez {self.stale_after:.0f}s.")

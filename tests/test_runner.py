@@ -1,9 +1,11 @@
 import os
+import subprocess
+import sys
 import threading
 
 import pytest
 
-from edgerunner.runner import AlreadyRunningError, Runner, request_stop_file
+from edgerunner.runner import AlreadyRunningError, Runner, pid_alive, request_stop_file
 
 
 def test_runs_n_cycles_and_marks_stopped(make_pipeline):
@@ -41,9 +43,25 @@ def test_stale_stop_file_cleared_at_start(make_pipeline):
 
 def test_second_instance_refused_while_heartbeat_fresh(make_pipeline):
     p = make_pipeline()
-    p.store.set_kv("runner", {"state": "running", "pid": os.getpid() + 1, "ts": 1e12})
+    p.store.set_kv("runner", {"state": "running", "pid": os.getppid(), "ts": 1e12})  # pid vivant
     with pytest.raises(AlreadyRunningError):
         Runner(p, clock=lambda: 1e12 + 10).acquire()
+
+
+def test_fresh_heartbeat_of_dead_pid_allows_takeover(make_pipeline):
+    """Runner tué (terminal fermé, reboot) : on reprend sans attendre stale_after."""
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    assert not pid_alive(proc.pid)
+    p = make_pipeline()
+    p.store.set_kv("runner", {"state": "running", "pid": proc.pid, "ts": 1e12})
+    Runner(p, clock=lambda: 1e12 + 10).acquire()
+    assert p.store.get_kv("runner")["pid"] == os.getpid()
+
+
+def test_pid_alive():
+    assert pid_alive(os.getpid())
+    assert pid_alive("pas un pid"), "en cas de doute, on considere le runner vivant"
 
 
 def test_stale_heartbeat_allows_takeover(make_pipeline):
