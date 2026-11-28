@@ -58,7 +58,7 @@ features (`feature_*`). Toutes gratuites, sans clé API ni compte.
 | Série | Exemples | Source | Horodatée à… |
 |---|---|---|---|
 | Volatilité | ^VIX, ^VIX9D, ^VIX3M, ^VIX6M, ^VVIX, ^SKEW, ^MOVE | Yahoo | la clôture |
-| Vol implicite par actif | ^OVX → pétrole, ^GVZ → or, ^VXN → Nasdaq, ^RVX → Russell (`targets`) | Yahoo | la clôture |
+| Vol implicite par actif | ^OVX → pétrole, ^GVZ → or, ^VXN → Nasdaq (Yahoo), RVXCLS → Russell (FRED) (`targets`) | Yahoo / FRED | la clôture |
 | Structure par terme / ratios | ^VIX/^VIX3M, HYG/IEF, XLY/XLP, SPY/TLT, CPER/GLD, GLD/SLV, IWM/SPY, EEM/SPY, XLU/SPY, TIP/IEF | `derived` (séries déjà collectées) | la clôture |
 | Macro / taux | T10Y2Y, T10Y3M, BAA10Y, DFII10, T10YIE, DTWEXBGS ; H.15 : DGS5/10/30, DFII5, T5YIE, T5YIFR | FRED (CSV public) | J+1 ouvré |
 | Positionnement COT | spéculateurs nets en % de l'OI, 31 marchés | CFTC (API Socrata) | samedi après la publication du vendredi |

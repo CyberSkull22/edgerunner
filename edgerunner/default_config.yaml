@@ -221,7 +221,13 @@ universe:
       - {symbol: "^OVX", targets: [USO, BNO, UGA, XLE, XOP]}   # pétrole
       - {symbol: "^GVZ", targets: [GLD, SLV, GDX]}             # or
       - {symbol: "^VXN", targets: [QQQ, XLK, SMH]}             # Nasdaq 100
-      - {symbol: "^RVX", targets: [IWM, SIZE]}                 # Russell 2000
+  - group: asset_volatility_fred    # ^RVX n'est plus servi par Yahoo (nov. 2026) : copie CBOE via FRED
+    source: fred
+    asset_class: vol_index
+    role: signal
+    timeframes: ["1d"]
+    symbols:
+      - {symbol: RVXCLS, targets: [IWM, SIZE]}                 # Russell 2000 (vol implicite)
   - group: vol_term_structure
     source: derived
     asset_class: vol_term
