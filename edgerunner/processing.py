@@ -48,7 +48,11 @@ def clean_bars(raw: pd.DataFrame, spike_k: float = 12.0) -> tuple[pd.DataFrame, 
     - tri + dédoublonnage de l'index
     - suppression des clôtures NaN / <= 0
     - cohérence OHLC (high >= max(open, close), low <= min(open, close))
-    - suppression des pics isolés (aller-retour > spike_k * MAD) = erreurs de données
+    - suppression des pics isolés (aller-retour > spike_k * échelle) = erreurs de données.
+      L'échelle est CAUSALE (médiane glissante des |rendements| PASSÉS) : un krach réel
+      n'est jamais jugé à l'aune de la volatilité future. La confirmation « aller-retour »
+      regarde forcément la barre suivante : c'est voulu, et conservateur (retirer un mauvais
+      tick ne fait que supprimer des gains fictifs de retour à la moyenne).
     """
     rep = {"n_raw": int(len(raw)), "dupes": 0, "nan": 0, "nonpos": 0, "spikes": 0}
     if raw is None or len(raw) == 0:
@@ -71,17 +75,20 @@ def clean_bars(raw: pd.DataFrame, spike_k: float = 12.0) -> tuple[pd.DataFrame, 
     df["low"] = df[["open", "low", "close"]].min(axis=1)
 
     if len(df) > 20:
-        lr = np.log(df["close"]).diff().to_numpy()
-        scale = _robust_scale(lr)
-        if scale > 0:
+        lr_s = np.log(df["close"]).diff()
+        lr = lr_s.to_numpy()
+        # échelle robuste causale : 1.4826 x médiane des |rendements| des 250 barres précédentes
+        scale = (lr_s.abs().rolling(250, min_periods=20).median().shift(1) * 1.4826).to_numpy()
+        with np.errstate(invalid="ignore"):
             thr = spike_k * scale
             nxt = np.r_[lr[1:], np.nan]
             spike = (
-                (np.abs(lr) > thr) & (np.abs(nxt) > thr) & (np.sign(lr) != np.sign(nxt))
+                (scale > 0) & (np.abs(lr) > thr) & (np.abs(nxt) > thr) & (np.sign(lr) != np.sign(nxt))
                 & (np.abs(lr + nxt) < 0.5 * np.abs(lr))
             )
-            spike = np.nan_to_num(spike, nan=False).astype(bool)
-            rep["spikes"] = int(spike.sum())
+        spike = np.nan_to_num(spike, nan=False).astype(bool)
+        rep["spikes"] = int(spike.sum())
+        if spike.any():
             df = df[~spike]
     rep["n_clean"] = int(len(df))
     return df, rep
@@ -105,7 +112,34 @@ def quality_report(df: pd.DataFrame) -> dict:
     }
 
 
-def prepare_dataset(key: str, raw: pd.DataFrame) -> Dataset:
+def clean_series(raw: pd.DataFrame) -> tuple[pd.DataFrame, dict]:
+    """Nettoyage d'une série de valeurs (taux, spread, funding, positionnement) :
+    tri, dédoublonnage, suppression des NaN. Les valeurs nulles ou négatives sont
+    légitimes et les variations brutales aussi (pas de filtre de pics)."""
+    rep = {"n_raw": int(len(raw)) if raw is not None else 0, "dupes": 0, "nan": 0, "nonpos": 0, "spikes": 0}
+    if raw is None or len(raw) == 0:
+        return pd.DataFrame(columns=OHLCV, dtype=float), rep
+    df = raw.sort_index()
+    dup = df.index.duplicated(keep="last")
+    rep["dupes"] = int(dup.sum())
+    df = df[~dup]
+    nan = df["close"].isna()
+    rep["nan"] = int(nan.sum())
+    df = df[~nan].copy()
+    for c in ("open", "high", "low"):
+        df[c] = df["close"]
+    df["volume"] = df["volume"].fillna(0.0)
+    rep["n_clean"] = int(len(df))
+    return df, rep
+
+
+def prepare_dataset(key: str, raw: pd.DataFrame, kind: str = "price") -> Dataset:
+    if kind == "series":
+        df, rep = clean_series(raw)
+        df = df.copy()
+        df["ret"] = df["close"].diff().fillna(0.0)  # variation absolue (valeurs possiblement <= 0)
+        rep.update({"n_bars": int(len(df))})
+        return Dataset(key=key, df=df, ppy=periods_per_year(df.index), quality=rep)
     df, rep = clean_bars(raw)
     df = df.copy()
     df["ret"] = df["close"].pct_change().fillna(0.0)
@@ -120,11 +154,26 @@ class DatasetCache:
         self.store = store
         self.maxsize = maxsize
         self._cache: OrderedDict[str, tuple[tuple, Dataset]] = OrderedDict()
+        self._assets: dict[str, dict] | None = None
         self.hits = 0
         self.misses = 0
 
+    def refresh(self) -> None:
+        """Charge les versions de TOUS les actifs en une requête. Tant que `refresh` n'est
+        pas rappelé, `get` ne relit plus la table assets à chaque appel (gros gain en
+        évaluation). Le pipeline l'appelle après chaque collecte."""
+        self._assets = {r["key"]: r for r in self.store.list_assets()}
+
+    def invalidate(self) -> None:
+        self._assets = None
+
+    def _asset_row(self, key: str) -> dict | None:
+        if self._assets is not None:
+            return self._assets.get(key)
+        return self.store.get_asset(key)
+
     def get(self, key: str) -> Dataset | None:
-        asset = self.store.get_asset(key)
+        asset = self._asset_row(key)
         if not asset or not asset.get("n_bars"):
             return None
         version = (asset.get("last_bar"), asset.get("n_bars"), asset.get("last_fetch"))
@@ -137,7 +186,7 @@ class DatasetCache:
         raw = self.store.read_bars(key)
         if raw is None or len(raw) == 0:
             return None
-        ds = prepare_dataset(key, raw)
+        ds = prepare_dataset(key, raw, asset.get("kind") or "price")
         self._cache[key] = (version, ds)
         self._cache.move_to_end(key)
         while len(self._cache) > self.maxsize:

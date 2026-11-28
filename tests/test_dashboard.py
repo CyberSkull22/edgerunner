@@ -88,3 +88,16 @@ def test_dashboard_on_empty_store(tmp_path):
         s = c.get("/api/summary").json()
         assert s["runner"]["state"] == "never"
         assert c.get("/api/edges").json() == []
+
+
+def test_paper_endpoint_and_detail(client):
+    c, p = client
+    books = c.get("/api/paper").json()
+    alive = c.get("/api/registry", params={"status": "alive"}).json()
+    alive += c.get("/api/registry", params={"status": "probation"}).json()  # suivie en paper aussi
+    assert {b["hyp_id"] for b in books} == {r["hyp_id"] for r in alive}
+    s = c.get("/api/summary").json()
+    assert s["paper"]["open"] == len(books)
+    if books:
+        d = c.get(f"/api/edge/{books[0]['hyp_id']}").json()
+        assert d["paper"]["id"] == books[0]["id"] and d["paper"]["curve"]["equity"]

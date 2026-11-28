@@ -47,17 +47,60 @@ class ResearchEngine:
         w = self.exploration / k + (1 - self.exploration) * rates / rates.sum()
         return w / w.sum()
 
-    def propose(self, assets: list[dict], n: int) -> list[dict]:
+    @staticmethod
+    def _informs(feature: dict, target: dict) -> bool:
+        targets = feature.get("targets") or ()
+        if not targets:
+            return True
+        tags = {target.get("asset_class"), target.get("grp"), target.get("symbol"), target.get("key")}
+        return any(t in tags for t in targets)
+
+    def _pools(self, asset: dict, assets: list[dict], leaders: list[dict] | None) -> dict[str, list[dict]]:
+        """Candidats leaders par type de pool, pour une cible donnée."""
+        if leaders is None:  # compat : leaders = cibles elles-mêmes, pas de features
+            return {"price": [a for a in assets if a["key"] != asset["key"]], "signal": []}
+        return {
+            "price": [a for a in leaders if a["key"] != asset["key"] and (a.get("kind") or "price") == "price"],
+            "signal": [a for a in leaders if a.get("role") == "signal" and a["key"] != asset["key"]
+                       and self._informs(a, asset)],
+        }
+
+    def propose(self, assets: list[dict], n: int, leaders: list[dict] | None = None) -> list[dict]:
+        """`assets` = cibles tradables ; `leaders` = toutes les séries utilisables comme
+        information (cibles + séries « signal », annotées role/kind/targets)."""
         if not assets or n <= 0:
             return []
-        proposals: dict[str, dict] = {}
+        fresh: dict[str, dict] = {}      # nouvelles (absentes de la base), dans l'ordre de tirage
+        pending: dict[str, dict] = {}    # tirées, pas encore confrontées à la base
+        seen: set[str] = set()
         stats = {r["family"]: r for r in self.store.family_stats()}
         weights_cache: dict[tuple, np.ndarray] = {}
+        pools_cache: dict[str, dict[str, list[dict]]] = {}
+
+        def flush() -> None:
+            # Confronte les tirages à la base PENDANT la boucle : auparavant le filtrage avait
+            # lieu après, si bien qu'un espace aux trois quarts exploré renvoyait ~0 hypothèse
+            # (les n tirages étaient presque tous déjà connus) et le runner se croyait à court.
+            known = self.store.existing_ids(pending.keys())
+            for hid, h in pending.items():
+                if hid not in known and len(fresh) < n:
+                    fresh[hid] = h
+            pending.clear()
+
         attempts = 0
-        while len(proposals) < n and attempts < n * 20:
+        max_attempts = max(n * 50, 5000)
+        while len(fresh) < n and attempts < max_attempts:
+            if pending and (len(fresh) + len(pending) >= n or len(pending) >= 512):
+                flush()
+                continue
             attempts += 1
             asset = assets[int(self.rng.integers(len(assets)))]
-            names = [f for f, fam in self.families.items() if fam.supports(asset["timeframe"])]
+            if asset["key"] not in pools_cache:
+                pools_cache[asset["key"]] = self._pools(asset, assets, leaders)
+            pools = pools_cache[asset["key"]]
+            # les familles à features ne sont proposées que si une série compatible existe
+            names = [f for f, fam in self.families.items() if fam.supports(asset["timeframe"])
+                     and not (fam.needs_leader and fam.leader_pool == "signal" and not pools["signal"])]
             if not names:
                 continue
             key = tuple(names)
@@ -69,14 +112,16 @@ class ResearchEngine:
                 continue
             leader_key = None
             if fam.needs_leader:
-                others = [a for a in assets if a["key"] != asset["key"]]
+                others = pools.get(fam.leader_pool, [])
                 if not others:
                     continue
                 leader_key = others[int(self.rng.integers(len(others)))]["key"]
             hid = hypothesis_id(asset["key"], fam.name, params, leader_key)
-            if hid in proposals:
+            if hid in seen:
                 continue
-            proposals[hid] = {"id": hid, "asset_key": asset["key"], "family": fam.name,
-                              "params": params, "leader_key": leader_key}
-        known = self.store.existing_ids(proposals.keys())
-        return [h for hid, h in proposals.items() if hid not in known]
+            seen.add(hid)
+            pending[hid] = {"id": hid, "asset_key": asset["key"], "family": fam.name,
+                            "params": params, "leader_key": leader_key}
+        if pending:
+            flush()
+        return list(fresh.values())

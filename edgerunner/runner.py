@@ -130,6 +130,7 @@ class Runner:
                     signal.signal(sig, handler)
                 except (ValueError, OSError):
                     pass
+            self.pipeline.close()
             self.heartbeat("stopped", state="stopped")
             self.stop_file.unlink(missing_ok=True)
             self.store.log_event("info", "runner", f"Runner arrêté après {self.cycles} cycles")

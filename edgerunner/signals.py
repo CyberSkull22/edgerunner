@@ -26,9 +26,15 @@ class Family:
     grid: dict[str, list]
     description: str
     needs_leader: bool = False
+    # D'où vient le leader : "price" = n'importe quel actif à prix positifs (lead_lag) ;
+    # "signal" = une série « signal seulement » autorisée pour la cible (features).
+    leader_pool: str = "price"
     timeframes: tuple[str, ...] | None = None  # None = tous
     constraint: Callable[[dict], bool] | None = None
     asset_constraint: Callable[[dict, dict], bool] | None = None  # (params, asset_row) -> ok
+    # Signal purement calendaire (aucune information de prix) : connu à l'avance, donc
+    # exécutable au close de t (ordre MOC) même en mode d'exécution next_open.
+    calendar: bool = False
 
     def valid(self, params: dict) -> bool:
         return self.constraint is None or self.constraint(params)
@@ -41,14 +47,24 @@ class Family:
             p = {k: v[int(rng.integers(len(v)))] for k, v in self.grid.items()}
             p = {k: (v.item() if hasattr(v, "item") else v) for k, v in p.items()}
             if self.valid(p):
+                # overlays : clé omise quand None -> les hypothèses « nues » gardent leur ID historique
+                for k, choices in OVERLAYS.items():
+                    o = choices[int(rng.integers(len(choices)))]
+                    if o is not None:
+                        p[k] = o
                 return p
         return None
 
-    def grid_size(self) -> int:
+    def base_grid_size(self) -> int:
         n = 1
         for v in self.grid.values():
             n *= len(v)
         return n
+
+    def grid_size(self) -> int:
+        """Taille de l'espace de paramètres, overlays compris (borne supérieure : les
+        contraintes de validité ne sont pas décomptées)."""
+        return self.base_grid_size() * overlay_count()
 
     def supports(self, timeframe: str) -> bool:
         return self.timeframes is None or timeframe in self.timeframes
@@ -192,6 +208,48 @@ def trend_low_vol(df: pd.DataFrame, lookback: int, window: int, **_) -> pd.Serie
     return _out(np.where(rv < med, trend, 0.0), df.index)
 
 
+def gap_reversion(df: pd.DataFrame, k: float, hold: int, mode: str = "long_short", **_) -> pd.Series:
+    """Fade des gaps de nuit : si l'ouverture de t s'écarte de la clôture de t-1 de plus de
+    k écarts-types (vol des rendements 20 barres, connue à t-1), on prend la position
+    inverse du gap à la clôture de t, tenue `hold` barres."""
+    prev = df["close"].shift(1)
+    gap = df["open"] / prev - 1.0
+    vol = df["close"].pct_change(fill_method=None).rolling(20, min_periods=20).std().shift(1)
+    trig = np.where(gap.abs() > k * vol, -np.sign(gap), np.nan)
+    pos = pd.Series(trig, index=df.index).ffill(limit=max(hold - 1, 0)) if hold > 1 else pd.Series(trig, index=df.index)
+    return _apply_mode(_out(pos.fillna(0.0), df.index), mode)
+
+
+def high_proximity(df: pd.DataFrame, window: int, threshold: float, mode: str = "long_short", **_) -> pd.Series:
+    """Proximité du plus haut (George & Hwang) : long quand la clôture est à moins de
+    (1 - threshold) du plus haut des `window` barres, short quand elle est aussi près du plus bas."""
+    c = df["close"]
+    hi = df["high"].rolling(window, min_periods=window).max()
+    lo = df["low"].rolling(window, min_periods=window).min()
+    near_hi = (c >= threshold * hi).to_numpy()
+    near_lo = (c * threshold <= lo).to_numpy()
+    return _apply_mode(_out(np.where(near_hi, 1.0, np.where(near_lo, -1.0, 0.0)), df.index), mode)
+
+
+def atr_breakout(df: pd.DataFrame, window: int, k: float, mode: str = "long_short", **_) -> pd.Series:
+    """Canal de Keltner : entrée quand la clôture sort de EMA ± k·ATR (de la barre précédente),
+    sortie au retour sur l'EMA."""
+    c = df["close"]
+    prev = c.shift(1)
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - prev).abs(), (df["low"] - prev).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(span=window, adjust=False, min_periods=window).mean().shift(1)
+    mid = c.ewm(span=window, adjust=False, min_periods=window).mean().shift(1)
+    up, dn = mid + k * atr, mid - k * atr
+    pos = _hysteresis(c > up, c < mid, c < dn, c > mid)
+    return _apply_mode(_out(pos, df.index), mode)
+
+
+def month_of_year(df: pd.DataFrame, month: int, direction: int = 1, **_) -> pd.Series:
+    """Saisonnalité mensuelle : exposé (direction) pendant le mois `month` de la barre suivante."""
+    nxt = _next_bar_ts(df.index)
+    return _out(np.where(nxt.month == month, float(direction), 0.0), df.index)
+
+
 def align_leader(target_index: pd.DatetimeIndex, leader_close: pd.Series) -> pd.Series:
     """Aligne la série du leader sur l'index cible en n'utilisant que des barres
     STRICTEMENT antérieures (évite le look-ahead entre fuseaux / heures de clôture)."""
@@ -209,6 +267,105 @@ def lead_lag(df: pd.DataFrame, lookback: int, direction: int = 1, leader: pd.Dat
     lc = align_leader(df.index, leader["close"])
     r = lc.pct_change(lookback, fill_method=None)
     return _out(np.sign(r) * direction, df.index)
+
+
+def _feature(df: pd.DataFrame, leader: pd.DataFrame | None) -> pd.Series | None:
+    """Valeur de la feature alignée sur la cible (strictement antérieure), ou None."""
+    if leader is None or len(leader) == 0:
+        return None
+    return align_leader(df.index, leader["close"])
+
+
+def feature_regime(df: pd.DataFrame, window: int, when: str, action: int,
+                   leader: pd.DataFrame | None = None, **_) -> pd.Series:
+    """Exposition conditionnée au régime d'une série externe : position `action` quand la
+    feature est au-dessus (ou en dessous) de sa médiane glissante, à plat sinon.
+    Ex. long SPY quand le spread de crédit est sous sa médiane 1 an."""
+    lv = _feature(df, leader)
+    if lv is None:
+        return _out(np.zeros(len(df)), df.index)
+    med = lv.rolling(window, min_periods=max(2, window // 2)).median()
+    cond = (lv > med) if when == "above" else (lv < med)
+    ok = (cond & med.notna() & lv.notna()).to_numpy()
+    return _out(np.where(ok, float(action), 0.0), df.index)
+
+
+def feature_zscore(df: pd.DataFrame, window: int, entry: float, direction: int,
+                   leader: pd.DataFrame | None = None, **_) -> pd.Series:
+    """Extrêmes d'une série externe : z-score de son niveau ; position direction·signe(z)
+    quand |z| > entry, conservée jusqu'au retour de z à 0 (hystérésis).
+    Ex. positionnement COT extrême, funding extrême, courbe très inversée."""
+    lv = _feature(df, leader)
+    if lv is None:
+        return _out(np.zeros(len(df)), df.index)
+    mean = lv.rolling(window, min_periods=max(2, window // 2)).mean()
+    std = lv.rolling(window, min_periods=max(2, window // 2)).std()
+    z = ((lv - mean) / std.replace(0, np.nan)).to_numpy()
+    pos = _hysteresis(z > entry, z <= 0, z < -entry, z >= 0)
+    return _out(pos * float(direction), df.index)
+
+
+def feature_trend(df: pd.DataFrame, lookback: int, direction: int,
+                  leader: pd.DataFrame | None = None, **_) -> pd.Series:
+    """Variation absolue d'une série externe sur N barres (valable pour des séries
+    négatives, contrairement à lead_lag qui utilise des rendements)."""
+    lv = _feature(df, leader)
+    if lv is None:
+        return _out(np.zeros(len(df)), df.index)
+    return _out(np.sign(lv.diff(lookback)) * float(direction), df.index)
+
+
+# ----------------------------------------------------------------- overlays
+# Transformations génériques appliquées APRÈS n'importe quelle famille. Elles multiplient
+# l'espace de recherche par des combinaisons « signal × filtre × dimensionnement ».
+OVERLAYS: dict[str, list] = {
+    "filter": [None, "trend200", "low_vol", "high_vol"],
+    "sizing": [None, "voltarget"],
+}
+
+
+def overlay_count() -> int:
+    n = 1
+    for v in OVERLAYS.values():
+        n *= len(v)
+    return n
+
+
+def _realized_vol(df: pd.DataFrame, window: int = 20) -> pd.Series:
+    r = df["ret"] if "ret" in df else df["close"].pct_change(fill_method=None)
+    return r.rolling(window, min_periods=window).std()
+
+
+def apply_overlays(df: pd.DataFrame, pos: pd.Series, params: dict) -> pd.Series:
+    """Applique filtre et dimensionnement (causaux : n'utilisent que l'info jusqu'à t)."""
+    flt, sizing = params.get("filter"), params.get("sizing")
+    if flt is None and sizing is None:
+        return pos
+    v = pos.to_numpy(dtype=float).copy()
+    if flt == "trend200":
+        # dans le sens de la tendance longue seulement : longs au-dessus de la SMA200, shorts en dessous
+        c = df["close"]
+        sma = c.rolling(200, min_periods=200).mean()
+        up = (c > sma).to_numpy()
+        dn = (c < sma).to_numpy()
+        v = np.where(v > 0, np.where(up, v, 0.0), np.where(v < 0, np.where(dn, v, 0.0), 0.0))
+    elif flt in ("low_vol", "high_vol"):
+        rv = _realized_vol(df)
+        med = rv.rolling(250, min_periods=125).median()
+        low = (rv < med).to_numpy()
+        ok = med.notna().to_numpy() & (low if flt == "low_vol" else ~low)
+        v = np.where(ok, v, 0.0)
+    elif flt is not None:
+        raise ValueError(f"filtre inconnu: {flt}")
+    if sizing == "voltarget":
+        # exposition inversement proportionnelle à la vol réalisée, cible = sa médiane 1 an, plafond 1
+        rv = _realized_vol(df)
+        med = rv.rolling(250, min_periods=125).median()
+        scale = (med / rv.replace(0, np.nan)).clip(upper=1.0).to_numpy()
+        v = v * np.nan_to_num(scale, nan=0.0)
+    elif sizing is not None:
+        raise ValueError(f"dimensionnement inconnu: {sizing}")
+    return _out(v, df.index)
 
 
 MODES = ["long_short", "long_only"]
@@ -231,15 +388,39 @@ FAMILIES: dict[str, Family] = {
                "Retournement court terme"),
         Family("day_of_week", day_of_week, {"day": [0, 1, 2, 3, 4, 5, 6], "direction": [1, -1]},
                "Saisonnalité jour de la semaine", timeframes=("1d",),
-               asset_constraint=lambda p, a: p["day"] <= 4 or a.get("asset_class") == "crypto"),
+               asset_constraint=lambda p, a: p["day"] <= 4 or a.get("asset_class") == "crypto",
+               calendar=True),
         Family("turn_of_month", turn_of_month, {"before": [1, 2, 3, 4], "after": [1, 2, 3, 4]},
-               "Effet tournant du mois", timeframes=("1d",)),
+               "Effet tournant du mois", timeframes=("1d",), calendar=True),
         Family("vol_regime", vol_regime, {"window": [10, 20, 60], "regime": ["long_low_vol", "long_high_vol"]},
                "Exposition conditionnée au régime de volatilité"),
         Family("trend_low_vol", trend_low_vol, {"lookback": [10, 20, 60, 120], "window": [10, 20, 60]},
                "Momentum actif seulement en volatilité basse"),
+        Family("gap_reversion", gap_reversion,
+               {"k": [0.5, 1.0, 1.5, 2.0], "hold": [1, 3, 5], "mode": MODES},
+               "Fade des gaps de nuit (ouverture vs clôture précédente, en écarts-types)",
+               timeframes=("1d",), asset_constraint=lambda p, a: a.get("asset_class") != "crypto"),
+        Family("high_proximity", high_proximity,
+               {"window": [60, 120, 250], "threshold": [0.9, 0.95, 0.98], "mode": MODES},
+               "Proximité du plus haut / plus bas sur N barres (ancrage, George & Hwang)"),
+        Family("atr_breakout", atr_breakout,
+               {"window": [10, 20, 50], "k": [1.0, 1.5, 2.0, 3.0], "mode": MODES},
+               "Cassure de canal de Keltner (EMA ± k·ATR), sortie sur l'EMA"),
+        Family("month_of_year", month_of_year, {"month": list(range(1, 13)), "direction": [1, -1]},
+               "Saisonnalité mois de l'année", timeframes=("1d",), calendar=True),
         Family("lead_lag", lead_lag, {"lookback": [1, 2, 5, 20], "direction": [1, -1]},
                "Signal issu d'un autre actif (leader) décalé", needs_leader=True),
+        Family("feature_regime", feature_regime,
+               {"window": [20, 60, 120, 250], "when": ["above", "below"], "action": [1, -1]},
+               "Régime d'une série externe (macro, vol, funding, COT) vs sa médiane",
+               needs_leader=True, leader_pool="signal"),
+        Family("feature_zscore", feature_zscore,
+               {"window": [20, 60, 250], "entry": [1.0, 1.5, 2.0], "direction": [1, -1]},
+               "Extrême (z-score) d'une série externe, sortie au retour à la moyenne",
+               needs_leader=True, leader_pool="signal"),
+        Family("feature_trend", feature_trend, {"lookback": [1, 5, 20, 60], "direction": [1, -1]},
+               "Variation d'une série externe sur N barres",
+               needs_leader=True, leader_pool="signal"),
     ]
 }
 
@@ -248,6 +429,13 @@ def generate_signal(family: str, df: pd.DataFrame, params: dict, leader: pd.Data
     fam = FAMILIES[family]
     if not fam.valid(params):
         raise ValueError(f"Paramètres invalides pour {family}: {params}")
-    if fam.needs_leader:
-        return fam.fn(df, leader=leader, **params)
-    return fam.fn(df, **params)
+    base = {k: v for k, v in params.items() if k not in OVERLAYS}
+    sig = fam.fn(df, leader=leader, **base) if fam.needs_leader else fam.fn(df, **base)
+    return apply_overlays(df, sig, params)
+
+
+def uses_close_execution(family: str, params: dict) -> bool:
+    """Vrai si le signal peut être exécuté au close de t même en mode next_open : signal
+    calendaire SANS overlay dépendant des prix."""
+    fam = FAMILIES[family]
+    return fam.calendar and params.get("filter") is None and params.get("sizing") is None
