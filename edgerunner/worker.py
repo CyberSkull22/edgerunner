@@ -17,7 +17,7 @@ from pathlib import Path
 import pandas as pd
 
 from .config import Settings
-from .engine import evaluate_hypothesis
+from .engine import cell_effective_trials, evaluate_hypothesis
 from .processing import Dataset, prepare_dataset
 from .storage import safe_filename
 
@@ -80,3 +80,20 @@ def run_task(task: dict) -> dict:
 def run_tasks(tasks: list[dict]) -> list[dict]:
     """Un bloc de tâches contiguës (même actif le plus souvent) : un seul aller-retour IPC."""
     return [run_task(t) for t in tasks]
+
+
+def run_neff_tasks(tasks: list[dict]) -> list[dict]:
+    """Calcule le N effectif de cellules. Tâche : {asset_key, family, samples, asset_class,
+    n_total, seed, metas: {key: meta}}."""
+    assert _CTX is not None, "worker non initialisé"
+    out = []
+    for t in tasks:
+        try:
+            get = lambda k, m=t["metas"]: _CTX.dataset(k, m.get(k))
+            r = cell_effective_trials(t["asset_key"], t["family"], t["samples"], get, _CTX.s,
+                                      t["asset_class"], t["n_total"], t["seed"])
+            out.append({"ok": True, "asset_key": t["asset_key"], "family": t["family"], **r})
+        except Exception as e:
+            out.append({"ok": False, "asset_key": t["asset_key"], "family": t["family"],
+                        "error": f"{type(e).__name__}: {e}"})
+    return out

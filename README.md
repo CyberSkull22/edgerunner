@@ -11,6 +11,7 @@ market data collector ─► data processing ─► research engine ─► backt
                                      └──────────── revalidation / détection de décroissance ◄──┤
                                                                                                 ▼
                                                                   paper trading des edges vivants (barre par barre)
+                                                                  watchlist forward-only des quasi-edges (vrai OOS)
 ```
 
 ## Démarrage rapide
@@ -21,6 +22,7 @@ edgerunner universe                 # liste les ~130 séries suivies
 edgerunner run --dashboard          # lance le pipeline 24/7 + dashboard sur http://127.0.0.1:8050
 edgerunner stop                     # arrêt propre (depuis un autre terminal)
 edgerunner status                   # état JSON + top edges
+edgerunner watchlist                # quasi-edges jugés sur les seules barres postérieures (--all)
 edgerunner compact                  # allège la base (métriques des rejets) + VACUUM
 edgerunner reset-research --yes     # archive la base de recherche, repart à zéro (barres gardées)
 pytest                              # batterie de tests (≈40 s, hors réseau)
@@ -34,9 +36,9 @@ dans OneDrive** : SQLite + synchro cloud = risque de corruption.
 
 | Classe | Exemples | Source |
 |---|---|---|
-| ETF indices US / secteurs / internationaux | SPY, QQQ, XLK, SMH, EWJ, INDA… | Yahoo |
+| ETF indices US / facteurs / secteurs / internationaux | SPY, QQQ, MTUM, USMV, XLK, XOP, EWJ, EWW… | Yahoo |
 | Actions US | AAPL, NVDA, JPM, XOM… | Yahoo |
-| Obligations | TLT, IEF, HYG, TIP… | Yahoo |
+| Obligations | TLT, IEF, HYG, TIP, MBB, BWX… | Yahoo |
 | Matières premières (ETF) | GLD, SLV, USO, UNG, CORN, DBA, DBC… | Yahoo |
 | Forex | EURUSD, USDJPY, USDMXN… | Yahoo |
 | Crypto (1d + 4h) | BTC, ETH, SOL… /USDT | Binance via ccxt |
@@ -56,8 +58,9 @@ features (`feature_*`). Toutes gratuites, sans clé API ni compte.
 | Série | Exemples | Source | Horodatée à… |
 |---|---|---|---|
 | Volatilité | ^VIX, ^VIX9D, ^VIX3M, ^VIX6M, ^VVIX, ^SKEW, ^MOVE | Yahoo | la clôture |
-| Structure par terme / ratios | ^VIX/^VIX3M, HYG/IEF, XLY/XLP, SPY/TLT | `derived` (séries déjà collectées) | la clôture |
-| Macro / taux | T10Y2Y, T10Y3M, BAA10Y, DFII10, T10YIE, DTWEXBGS… | FRED (CSV public) | J+1 ouvré |
+| Vol implicite par actif | ^OVX → pétrole, ^GVZ → or, ^VXN → Nasdaq, ^RVX → Russell (`targets`) | Yahoo | la clôture |
+| Structure par terme / ratios | ^VIX/^VIX3M, HYG/IEF, XLY/XLP, SPY/TLT, CPER/GLD, GLD/SLV, IWM/SPY, EEM/SPY, XLU/SPY, TIP/IEF | `derived` (séries déjà collectées) | la clôture |
+| Macro / taux | T10Y2Y, T10Y3M, BAA10Y, DFII10, T10YIE, DTWEXBGS ; H.15 : DGS5/10/30, DFII5, T5YIE, T5YIFR | FRED (CSV public) | J+1 ouvré |
 | Positionnement COT | spéculateurs nets en % de l'OI, 31 marchés | CFTC (API Socrata) | samedi après la publication du vendredi |
 | Funding crypto | somme journalière, 12 perpétuels | Binance USDⓈ-M via ccxt | fin de la journée UTC |
 
@@ -71,7 +74,9 @@ et l'API ne donne pas la date réelle de publication.
 ## Familles de signaux
 
 `tsmom`, `sma_cross`, `zscore_reversion`, `donchian_breakout`, `rsi_reversion`,
-`short_term_reversal`, `day_of_week`, `turn_of_month`, `vol_regime`, `trend_low_vol`,
+`short_term_reversal`, `day_of_week`, `turn_of_month`, `month_of_year`, `vol_regime`, `trend_low_vol`,
+`gap_reversion` (fade des gaps de nuit > k écarts-types, hors crypto), `high_proximity` (proximité
+du plus haut / plus bas N barres, George & Hwang), `atr_breakout` (canal de Keltner EMA ± k·ATR),
 `lead_lag` (signal d'un autre actif, aligné strictement dans le passé),
 `feature_regime` / `feature_zscore` / `feature_trend` (régime, extrême ou variation d'une
 série « signal » : courbe des taux, spread de crédit, structure VIX, COT, funding).
@@ -99,9 +104,13 @@ Le paper trading et les courbes du dashboard utilisent exactement les mêmes con
 Sur la partie in-sample (70 %) :
 - Sharpe annualisé net de coûts ≥ 0.6 et ≥ 30 trades
 - **Deflated Sharpe Ratio ≥ 0.95** dans la *cellule* (actif × famille). Le nombre d'essais est
-  fixé **a priori** = taille de l'espace de la cellule (paramètres × overlays × leaders
-  possibles), et non le nombre d'essais déjà faits : le verdict ne dépend plus de l'ordre de
-  tirage. Variance des essais estimée de façon robuste (`evaluation.robust_trial_variance`).
+  fixé **a priori** sur l'espace de la cellule (paramètres × overlays × leaders possibles), et
+  non sur le nombre d'essais déjà faits : le verdict ne dépend pas de l'ordre de tirage. Mais
+  ces variantes sont très corrélées : le DSR utilise leur **nombre effectif** d'essais
+  indépendants, mesuré une fois par cellule sur 96 variantes (Li & Ji sur la corrélation des
+  rendements IS, extrapolé à tout l'espace par une loi puissance, ce qui le surestime : côté
+  prudent ; table `cell_neff`). Ex. : `tsmom` sur SPY = 144 variantes ≈ 35 essais
+  indépendants. Variance des essais estimée de façon robuste (`evaluation.robust_trial_variance`).
 - **FDR global (Benjamini-Hochberg, q = 10 %)** entre toutes les cellules, sur p = 1 − DSR :
   le DSR corrige la sélection *dans* une cellule, le BH le fait de chercher dans ~1 500
   cellules. Sans lui, quelques « edges » par jour sortaient du pur bruit.
@@ -129,6 +138,46 @@ en fin de cycle) :
 
 `edgerunner paper` (`--all` pour les portefeuilles clos), onglet **Paper** du dashboard, API `/api/paper`.
 Le verdict paper est informatif : il ne change pas le statut de l'edge au registre.
+
+### Probation
+
+Une hypothèse qui passe **tous** les contrôles (IS, DSR, alpha, cohérence, drawdown, OOS) **sauf le FDR
+global** n'est pas un edge : sur des milliers de cellules, il en sort par hasard. Elle reçoit le verdict
+`probation`, entre au registre avec le statut `probation` (non compté dans « Edges vivants ») et
+reçoit un portefeuille paper comme un edge : seule la performance réelle future, que rien n'a pu
+sur-ajuster, tranchera. Elle devient un edge (`promoted`) si elle passe un jour le FDR global ; elle
+est abandonnée (`dropped`, sans passer au cimetière) si un autre contrôle lâche à la revalidation.
+Onglet **Probation** du dashboard.
+
+## Vrai test hors échantillon (watchlist forward-only)
+
+Une fois l'espace de recherche exploré, relancer les mêmes tests sur les mêmes données ne peut plus
+rien révéler : chaque nouvel essai ne fait qu'ajouter du multiple testing. Ce qui peut encore faire
+émerger un edge :
+
+* **de nouvelles barres au fil du temps (vrai test hors échantillon)** → la watchlist ci-dessous, le
+  forward test des edges validés et le paper trading ;
+* **de nouvelles familles de signaux** → `gap_reversion`, `high_proximity`, `atr_breakout`,
+  `month_of_year` ajoutées ; le bandit les explore automatiquement (exploration minimale garantie) ;
+* **de nouveaux actifs ou de nouvelles données** → ETF facteurs, secteurs et pays supplémentaires,
+  vol implicite par classe d'actifs, ratios macro, taux H.15. Toute nouvelle série de l'univers est
+  collectée, puis ses cellules sont ouvertes à la recherche (et comptées dans le FDR global).
+
+La **watchlist** donne une seconde chance, honnête, aux quasi-edges (étape `watch`, avant `paper`) :
+- à chaque cycle, les meilleurs recalés (`rejected` / `rejected_oos`, DSR ≥ `watchlist.min_dsr`,
+  drawdown OK, actif tradable) entrent jusqu'à `watchlist.max_size` candidats suivis ;
+- chacun est **gelé à `data_end`**, la fin des données qui ont servi à le sélectionner : seules les
+  barres postérieures comptent, et la sélection ne les a jamais vues ;
+- jugement uniquement aux checkpoints k·`min_bars` (k = 1…`max_bars`/`min_bars`), sur exactement
+  les k·`min_bars` premières barres forward : le nombre de regards est fixé d'avance ;
+- `confirmed` si le t-stat Newey-West du rendement forward ≥ z exigé, avec un seuil **Bonferroni sur
+  (candidats jamais suivis × checkpoints)** : P(au moins une fausse confirmation) ≤ `alpha` ;
+  `failed` si le rendement forward est négatif à un checkpoint ; `expired` au dernier checkpoint
+  sans confirmation. Un verdict final n'est jamais réécrit.
+
+`edgerunner watchlist`, onglet **Hors échantillon** du dashboard, API `/api/watchlist`. Comme le
+paper, la watchlist est informative : une confirmation est journalisée (événement `watch`) mais ne
+modifie pas le registre.
 
 ## Robustesse 24/7
 
@@ -170,6 +219,7 @@ Pour un vrai 24/7 :
 | `test_collector.py` / `test_processing.py` / `test_storage.py` | normalisation, pagination ccxt, nettoyage, atomicité, leases |
 | `test_dashboard.py` | toutes les routes de l'API |
 | `test_methodology.py` | exécution open t+1 (le gap reste à l'ancienne position), portage des shorts, paper = backtest, Newey-West, BH, overlays sans look-ahead, filtre de pics causal, `propose()` sur espace presque épuisé, actifs `signal` jamais ciblés, essais a priori, FDR global, **parallèle = séquentiel**, `compact` / `reset-research` |
+| `test_methodology.py` (watchlist) | sur 300 candidats nuls, ≤ 1 fausse confirmation malgré les regards successifs ; un vrai edge est confirmé ; seules les barres postérieures au gel comptent, la date de gel ne bouge jamais |
 | `test_regression.py` | **golden master** : toute modif qui change les chiffres échoue. Si voulu : `pytest tests/test_regression.py --update-golden` |
 
 La CI GitHub Actions lance la suite sur Ubuntu + Windows à chaque push.

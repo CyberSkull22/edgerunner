@@ -85,7 +85,7 @@ CREATE TABLE IF NOT EXISTS edge_registry (
     family TEXT NOT NULL,
     params TEXT NOT NULL,
     leader_key TEXT,
-    status TEXT NOT NULL,              -- alive | dead
+    status TEXT NOT NULL,              -- alive | probation | dead | dropped (probation abandonnée)
     validated_at REAL NOT NULL,
     frozen_end TEXT,
     first_score REAL,
@@ -170,6 +170,37 @@ CREATE TABLE IF NOT EXISTS paper_marks (
     PRIMARY KEY (book_id, bar_ts)
 );
 CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+-- Nombre effectif d'essais indépendants d'une cellule (actif, famille), mesuré par la
+-- corrélation entre variantes ; n_total = taille brute de l'espace au moment de la mesure.
+CREATE TABLE IF NOT EXISTS cell_neff (
+    asset_key TEXT NOT NULL,
+    family TEXT NOT NULL,
+    n_eff REAL NOT NULL,
+    n_total INTEGER NOT NULL,
+    sample INTEGER NOT NULL,
+    computed_at REAL NOT NULL,
+    PRIMARY KEY (asset_key, family)
+);
+-- Watchlist « forward-only » : quasi-edges figés à frozen_end (fin des données qui ont servi
+-- à les sélectionner), jugés uniquement sur les barres postérieures. Un verdict final
+-- (confirmed / failed / expired) n'est jamais réécrit.
+CREATE TABLE IF NOT EXISTS watchlist (
+    hyp_id TEXT PRIMARY KEY,
+    asset_key TEXT NOT NULL,
+    family TEXT NOT NULL,
+    frozen_end TEXT NOT NULL,
+    is_dsr REAL,
+    status TEXT NOT NULL DEFAULT 'watching',
+    fwd_bars INTEGER NOT NULL DEFAULT 0,
+    fwd_sharpe REAL,
+    fwd_t REAL,
+    z_required REAL,
+    checkpoint INTEGER NOT NULL DEFAULT 0,
+    added_at REAL NOT NULL,
+    checked_at REAL,
+    decided_at REAL
+);
+CREATE INDEX IF NOT EXISTS idx_watch_status ON watchlist(status);
 CREATE TABLE IF NOT EXISTS events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts REAL NOT NULL,
@@ -436,31 +467,47 @@ class Store:
         verdict = row.get("verdict")
         prev = c.execute("SELECT * FROM edge_registry WHERE hyp_id=?", (hyp_id,)).fetchone()
         metrics = result.get("metrics") if isinstance(result.get("metrics"), dict) else {}
-        if verdict == "validated":
+        if verdict in ("validated", "probation"):
+            target = "alive" if verdict == "validated" else "probation"
             if prev is None:
                 h = c.execute("SELECT params, leader_key FROM hypotheses WHERE id=?", (hyp_id,)).fetchone()
                 c.execute(
                     "INSERT INTO edge_registry(hyp_id, asset_key, family, params, leader_key, status, "
                     "validated_at, frozen_end, first_score, first_is_sharpe, first_oos_sharpe, first_dsr, "
                     "first_metrics, last_checked, last_verdict, last_score, fwd_bars, fwd_sharpe) "
-                    "VALUES(?,?,?,?,?,'alive',?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (hyp_id, row["asset_key"], row["family"], h["params"] if h else "{}",
-                     h["leader_key"] if h else None, now, row.get("frozen_end") or row.get("data_end"),
+                     h["leader_key"] if h else None, target, now, row.get("frozen_end") or row.get("data_end"),
                      row.get("score"), row.get("is_sharpe"), row.get("oos_sharpe"), row.get("dsr"),
                      row.get("metrics"), now, verdict, row.get("score"), row.get("fwd_bars"),
                      row.get("fwd_sharpe")),
                 )
-                return "validated"
-            revived = prev["status"] == "dead"
+                return verdict
+            revived = prev["status"] in ("dead", "dropped")
             c.execute(
-                "UPDATE edge_registry SET status='alive', last_checked=?, last_verdict=?, last_score=?, "
+                "UPDATE edge_registry SET status=?, last_checked=?, last_verdict=?, last_score=?, "
                 "fwd_bars=?, fwd_sharpe=?, revivals=revivals+? WHERE hyp_id=?",
-                (now, verdict, row.get("score"), row.get("fwd_bars"), row.get("fwd_sharpe"),
+                (target, now, verdict, row.get("score"), row.get("fwd_bars"), row.get("fwd_sharpe"),
                  1 if revived else 0, hyp_id),
             )
-            return "revived" if revived else None
+            if revived:
+                return "revived"
+            if prev["status"] == "probation" and target == "alive":
+                return "promoted"
+            if prev["status"] == "alive" and target == "probation":
+                return "demoted"
+            return None
         if prev is None:
             return None
+        if prev["status"] == "probation":
+            # un candidat en probation n'a jamais été un edge : il sort sans passer au cimetière
+            # (deaths = compteur de générations, pour qu'un retour ouvre un nouveau paper)
+            c.execute(
+                "UPDATE edge_registry SET status='dropped', died_at=?, death_cause=?, deaths=deaths+1, "
+                "last_checked=?, last_verdict=?, last_score=?, fwd_bars=?, fwd_sharpe=? WHERE hyp_id=?",
+                (now, verdict, now, verdict, row.get("score"), row.get("fwd_bars"), row.get("fwd_sharpe"), hyp_id),
+            )
+            return "dropped"
         if prev["status"] == "alive":
             failed = [k for k, ok in (metrics.get("checks") or {}).items() if not ok]
             c.execute(
@@ -504,15 +551,17 @@ class Store:
                 "INSERT OR IGNORE INTO edge_registry(hyp_id, asset_key, family, params, leader_key, status, "
                 "validated_at, frozen_end, first_score, first_is_sharpe, first_oos_sharpe, first_dsr, "
                 "first_metrics, last_checked, last_verdict, last_score, fwd_bars, fwd_sharpe) "
-                "SELECT r.hyp_id, r.asset_key, r.family, COALESCE(h.params, '{}'), h.leader_key, 'alive', "
+                "SELECT r.hyp_id, r.asset_key, r.family, COALESCE(h.params, '{}'), h.leader_key, "
+                "CASE WHEN r.verdict='validated' THEN 'alive' ELSE 'probation' END, "
                 "COALESCE(r.evaluated_at, ?), COALESCE(r.frozen_end, r.data_end), r.score, r.is_sharpe, "
                 "r.oos_sharpe, r.dsr, r.metrics, r.evaluated_at, r.verdict, r.score, r.fwd_bars, r.fwd_sharpe "
-                "FROM results r LEFT JOIN hypotheses h ON h.id=r.hyp_id WHERE r.verdict='validated'",
+                "FROM results r LEFT JOIN hypotheses h ON h.id=r.hyp_id "
+                "WHERE r.verdict IN ('validated','probation')",
                 (time.time(),),
             ).rowcount
         missing = self.conn.execute(
             "SELECT COUNT(*) FROM results r LEFT JOIN edge_registry g ON g.hyp_id=r.hyp_id "
-            "WHERE r.verdict='validated' AND g.hyp_id IS NULL").fetchone()[0]
+            "WHERE r.verdict IN ('validated','probation') AND g.hyp_id IS NULL").fetchone()[0]
         if missing:  # ne devrait jamais arriver : on le signale bruyamment
             raise RuntimeError(f"{missing} edges validés absents du registre après réconciliation")
         return max(n, 0)
@@ -559,9 +608,10 @@ class Store:
 
     # ---------------------------------------------------------- paper trading
     def edges_to_paper(self) -> list[dict]:
-        """Edges vivants sans portefeuille paper pour leur vie actuelle (deaths = génération)."""
+        """Edges vivants ou en probation sans portefeuille paper pour leur vie actuelle
+        (deaths = génération)."""
         return self._decode(self._rows(
-            "SELECT g.* FROM edge_registry g WHERE g.status='alive' AND NOT EXISTS ("
+            "SELECT g.* FROM edge_registry g WHERE g.status IN ('alive','probation') AND NOT EXISTS ("
             "SELECT 1 FROM paper_books p WHERE p.hyp_id=g.hyp_id AND p.edge_gen=g.deaths) "
             "ORDER BY g.validated_at"), "params")
 
@@ -712,6 +762,110 @@ class Store:
         return {(r[0], r[1]): float(r[2]) for r in self.conn.execute(
             "SELECT asset_key, family, MAX(dsr) FROM results WHERE dsr IS NOT NULL GROUP BY asset_key, family")}
 
+    # ------------------------------------------------------- watchlist forward-only
+    def watch_candidates(self, min_dsr: float, limit: int) -> list[dict]:
+        """Quasi-edges pas encore suivis : recalés (critères IS ou OOS) mais DSR >= min_dsr."""
+        if limit <= 0:
+            return []
+        rows = self._rows(
+            "SELECT r.hyp_id, r.asset_key, r.family, r.dsr, r.data_end, r.metrics FROM results r "
+            "WHERE r.verdict IN ('rejected','rejected_oos') AND r.dsr >= ? AND r.is_sr_pp > 0 "
+            "AND r.data_end IS NOT NULL AND r.hyp_id NOT IN (SELECT hyp_id FROM watchlist) "
+            "ORDER BY r.dsr DESC LIMIT ?", (min_dsr, limit * 4))
+        out = []
+        for r in rows:
+            m = json.loads(r.pop("metrics") or "{}")
+            if (m.get("checks") or {}).get("drawdown", True):
+                out.append(r)
+            if len(out) >= limit:
+                break
+        return out
+
+    def add_watch(self, rows: Iterable[dict], now: float) -> int:
+        rows = list(rows)
+        with self.tx() as c:
+            c.executemany(
+                "INSERT OR IGNORE INTO watchlist(hyp_id, asset_key, family, frozen_end, is_dsr, added_at) "
+                "VALUES(?,?,?,?,?,?)",
+                [(r["hyp_id"], r["asset_key"], r["family"], r["data_end"], r.get("dsr"), now) for r in rows])
+        return len(rows)
+
+    def watch_count(self, status: str | None = None) -> int:
+        if status:
+            return int(self.conn.execute("SELECT COUNT(*) FROM watchlist WHERE status=?", (status,)).fetchone()[0])
+        return int(self.conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0])
+
+    def watch_counts(self) -> dict[str, int]:
+        return {r[0]: int(r[1]) for r in self.conn.execute("SELECT status, COUNT(*) FROM watchlist GROUP BY status")}
+
+    def update_watch(self, hyp_id: str, now: float, **fields: Any) -> None:
+        cols = ", ".join(f"{k}=?" for k in fields)
+        with self.tx() as c:
+            c.execute(f"UPDATE watchlist SET {cols}, checked_at=? WHERE hyp_id=? AND status='watching'",
+                      [*fields.values(), now, hyp_id])
+
+    def watchlist(self, status: str | None = None, limit: int = 1000) -> list[dict]:
+        sql = ("SELECT w.*, h.params, h.leader_key, a.symbol, a.timeframe, a.asset_class FROM watchlist w "
+               "LEFT JOIN hypotheses h ON h.id=w.hyp_id LEFT JOIN assets a ON a.key=w.asset_key WHERE 1=1")
+        args: list[Any] = []
+        if status:
+            sql += " AND w.status=?"
+            args.append(status)
+        sql += (" ORDER BY CASE w.status WHEN 'confirmed' THEN 0 WHEN 'watching' THEN 1 ELSE 2 END, "
+                "w.fwd_t DESC NULLS LAST LIMIT ?")
+        args.append(limit)
+        rows = self._rows(sql, args)
+        for r in rows:
+            r["params"] = json.loads(r["params"]) if r["params"] else {}
+        return rows
+
+    # ------------------------------------------------------- N effectif / rescoring
+    def cell_neffs(self) -> dict[tuple[str, str], tuple[float, int]]:
+        return {(r[0], r[1]): (float(r[2]), int(r[3])) for r in self.conn.execute(
+            "SELECT asset_key, family, n_eff, n_total FROM cell_neff")}
+
+    def set_cell_neffs(self, rows: Iterable[dict], now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self.tx() as c:
+            c.executemany(
+                "INSERT INTO cell_neff(asset_key, family, n_eff, n_total, sample, computed_at) "
+                "VALUES(?,?,?,?,?,?) ON CONFLICT(asset_key, family) DO UPDATE SET n_eff=excluded.n_eff, "
+                "n_total=excluded.n_total, sample=excluded.sample, computed_at=excluded.computed_at",
+                [(r["asset_key"], r["family"], float(r["n_eff"]), int(r["n_total"]), int(r.get("sample") or 0),
+                  now) for r in rows])
+
+    def result_cells(self) -> list[tuple[str, str]]:
+        return [(r[0], r[1]) for r in self.conn.execute(
+            "SELECT DISTINCT asset_key, family FROM results WHERE dsr IS NOT NULL")]
+
+    def iter_rescorable(self, batch: int = 5000) -> Iterator[list[dict]]:
+        """Résultats à Sharpe IS positif (les seuls dont le DSR peut compter), par lots."""
+        last = ""
+        while True:
+            rows = self._rows(
+                "SELECT hyp_id, asset_key, family, verdict, is_sr_pp, oos_sharpe, dsr, metrics FROM results "
+                "WHERE hyp_id > ? AND is_sr_pp > 0 AND dsr IS NOT NULL ORDER BY hyp_id LIMIT ?", (last, batch))
+            if not rows:
+                return
+            last = rows[-1]["hyp_id"]
+            yield rows
+
+    def update_dsrs(self, rows: Iterable[tuple[float, str, str]]) -> None:
+        """rows = (dsr, metrics_json, hyp_id)."""
+        with self.tx() as c:
+            c.executemany("UPDATE results SET dsr=?, metrics=? WHERE hyp_id=?", list(rows))
+
+    def requeue_hypotheses(self, ids: Iterable[str], now: float | None = None) -> int:
+        """Remet en file des hypothèses déjà évaluées (réévaluation complète)."""
+        ids = list(ids)
+        now = time.time() if now is None else now
+        with self.tx() as c:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                c.execute(f"UPDATE hypotheses SET status='pending', lease_until=NULL, attempts=0, updated_at=? "
+                          f"WHERE id IN ({','.join('?' * len(chunk))})", [now, *chunk])
+        return len(ids)
+
     def compact_results(self, compact_fn, batch: int = 2000) -> int:
         """Réécrit `metrics` en version compacte pour les verdicts sans suivi. Retourne le nb de lignes."""
         done = 0
@@ -761,7 +915,7 @@ class Store:
     def results_for_revalidation(self, older_than: float, limit: int = 200) -> list[dict]:
         return self._rows(
             "SELECT r.*, h.params, h.leader_key FROM results r JOIN hypotheses h ON h.id=r.hyp_id "
-            "WHERE r.verdict IN ('validated','decayed') AND r.evaluated_at < ? "
+            "WHERE r.verdict IN ('validated','probation','decayed') AND r.evaluated_at < ? "
             "ORDER BY r.evaluated_at LIMIT ?",
             (older_than, limit),
         )

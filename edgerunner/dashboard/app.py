@@ -65,6 +65,7 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None, settings: 
             "verdicts": st.verdict_counts(),
             "registry": st.registry_counts(),
             "paper": st.paper_counts(),
+            "watchlist": st.watch_counts(),
             "throughput_per_min": recent / 10.0,
             "assets": {
                 "total": len(assets),
@@ -145,6 +146,10 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None, settings: 
     @app.get("/api/paper")
     def paper(status: str | None = Query(None), limit: int = Query(500, ge=1, le=5000)):
         return _clean_json(store().paper_books(status=status or None, limit=limit))
+
+    @app.get("/api/watchlist")
+    def watchlist(status: str | None = Query(None), limit: int = Query(500, ge=1, le=5000)):
+        return _clean_json(store().watchlist(status=status or None, limit=limit))
 
     @app.get("/api/activity")
     def activity(hours: float = Query(6, gt=0, le=24 * 14), bucket: int = Query(300, ge=60, le=86400)):

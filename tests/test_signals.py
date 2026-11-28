@@ -18,6 +18,10 @@ def all_params(fam):
 
 
 DF = make_ohlcv(700, seed=3, start="2019-01-01")
+# gaps de nuit (open != clôture précédente) : sinon gap_reversion ne serait jamais exercé
+DF["open"] *= np.exp(np.random.default_rng(7).normal(0, 0.01, len(DF)))
+DF["high"] = np.maximum(DF["open"], DF["close"]) * 1.002
+DF["low"] = np.minimum(DF["open"], DF["close"]) * 0.998
 LEADER = make_ohlcv(720, seed=4, start="2018-12-20")
 CASES = [(name, p) for name, fam in FAMILIES.items() for p in all_params(fam)]
 
@@ -57,6 +61,8 @@ def test_signal_contract_and_no_lookahead(name, params):
 def test_every_family_trades_sometimes(name):
     fam = FAMILIES[name]
     df = make_ohlcv(1500, seed=11, start="2015-01-01", freq="D") if name == "day_of_week" else make_ohlcv(1500, seed=11)
+    if name == "gap_reversion":  # le jeu synthétique n'a pas de gaps de nuit (open = clôture précédente)
+        df["open"] *= np.exp(np.random.default_rng(5).normal(0, 0.01, len(df)))
     active = [
         (_sig(name, df, p, make_ohlcv(1500, seed=12)).abs() > 0).mean()
         for p in all_params(fam)

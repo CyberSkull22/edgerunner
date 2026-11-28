@@ -202,12 +202,41 @@ def test_n_trials_is_a_priori_and_order_independent(make_config, tmp_path):
     cfg = _cfg(make_config, tmp_path, "b", universe=_universe(["MOM_A", "RW_A", "RW_B"]))
     p = Pipeline(cfg, sources={"synthetic": SyntheticSource(n_max=3000)}, sleep=lambda s: None)
     key = "synthetic:MOM_A:1d"
+    assert p.n_total(key, "tsmom") == FAMILIES["tsmom"].grid_size()
+    assert p.n_total(key, "lead_lag") == FAMILIES["lead_lag"].grid_size() * 2  # 2 autres actifs prix
+    # sans mesure du N effectif : repli prudent sur la taille brute
     assert p.n_trials(key, "tsmom") == FAMILIES["tsmom"].grid_size()
-    assert p.n_trials(key, "lead_lag") == FAMILIES["lead_lag"].grid_size() * 2  # 2 autres actifs prix
-    before = p.n_trials(key, "tsmom")
     p.run_cycle()
-    assert p.n_trials(key, "tsmom") == before  # ne dépend pas du nombre d'essais déjà faits
+    measured = p.n_trials(key, "tsmom")
+    assert 1 <= measured < FAMILIES["tsmom"].grid_size()  # variantes corrélées -> N effectif < brut
+    p.run_cycle()
+    assert p.n_trials(key, "tsmom") == measured  # ne dépend pas du nombre d'essais déjà faits
+    # mesure déterministe : recalculée de zéro, elle donne la même valeur
+    p.store.conn.execute("DELETE FROM cell_neff")
+    p._neff = None
+    p._ensure_neff([(key, "tsmom")])
+    assert p.n_trials(key, "tsmom") == measured
     p.store.close()
+
+
+def test_effective_trials():
+    from edgerunner.evaluation import effective_trials, meff_li_ji, rescale_dsr, deflated_sharpe, _moments
+    rng = np.random.default_rng(1)
+    ind = rng.normal(size=(2000, 64))
+    assert meff_li_ji(np.corrcoef(ind.T)) > 50                    # indépendantes : ~K
+    base = rng.normal(size=(2000, 1))
+    dup = base + 0.01 * rng.normal(size=(2000, 64))
+    assert meff_li_ji(np.corrcoef(dup.T)) < 3                     # copies : ~1
+    assert effective_trials(dup, 10_000, rng) < 50                # copies : pas d'explosion
+    assert effective_trials(ind, 10_000, rng) > 1000              # indépendantes : ~brut
+    assert effective_trials(ind[:, :3], 500, rng) == 500          # échantillon trop pauvre : brut
+    # DSR re-noté sans backtest = DSR recalculé directement
+    r = 0.001 + 0.01 * rng.standard_t(5, size=1500)
+    mom = _moments(r)
+    psr = deflated_sharpe(r, 1, 1 / 1500, mom)
+    sr = r.mean() / r.std(ddof=1)
+    for n in (5, 300, 9000):
+        assert abs(rescale_dsr(psr, sr, n, 1 / 1500) - deflated_sharpe(r, n, 1 / 1500, mom)) < 1e-9
 
 
 def test_global_fdr_rejects_lucky_cell(make_config, tmp_path):
@@ -217,8 +246,11 @@ def test_global_fdr_rejects_lucky_cell(make_config, tmp_path):
     p._cell_p = {}
     lucky = {"asset_key": "synthetic:RW_A:1d", "family": "tsmom", "verdict": "validated", "dsr": 0.999,
              "is_sharpe": 1.0, "score": 1.0, "metrics": {"checks": {}, "consistency": 1.0}}
-    p._apply_fdr(lucky)  # p = 1e-3 > 0.1/2000
-    assert lucky["verdict"] == "rejected" and lucky["metrics"]["checks"]["fdr"] is False
+    p._apply_fdr(lucky)  # p = 1e-3 > 0.1/2000 : pas un edge, mais tout le reste passe -> probation
+    assert lucky["verdict"] == "probation" and lucky["metrics"]["checks"]["fdr"] is False
+    oos_fail = dict(lucky, verdict="rejected_oos", metrics={"checks": {}, "consistency": 1.0})
+    p._apply_fdr(oos_fail)
+    assert oos_fail["verdict"] == "rejected"  # échec OOS + FDR : rejet, pas de probation
     strong = dict(lucky, verdict="validated", dsr=1 - 1e-7, metrics={"checks": {}, "consistency": 1.0})
     p._apply_fdr(strong)
     assert strong["verdict"] == "validated" and strong["metrics"]["checks"]["fdr"] is True
@@ -268,3 +300,80 @@ def test_cli_compact_and_reset_research(make_config, tmp_path, monkeypatch, caps
     assert not (tmp_path / "e" / "state.db").exists()
     assert list((tmp_path / "e" / "archive").glob("*/state.db"))
     assert any((tmp_path / "e" / "bars").glob("*.parquet")), "les barres sont conservées"
+
+
+# ------------------------------------------------------------------ watchlist forward-only
+def _sequential_watch(r, n_watched, min_bars=120, max_bars=720, alpha=0.05):
+    """Rejoue les checkpoints successifs comme le pipeline : s'arrête au premier verdict final."""
+    from edgerunner.evaluation import watch_verdict
+    v = None
+    for k in range(1, max_bars // min_bars + 1):
+        v = watch_verdict(r[: k * min_bars], n_watched, min_bars, max_bars, alpha)
+        if v["status"] != "watching":
+            return v
+    return v
+
+
+def test_watch_verdict_controls_false_confirmations():
+    from edgerunner.evaluation import watch_verdict
+    rng = np.random.default_rng(42)
+    n = 300
+    confirmed = sum(_sequential_watch(rng.normal(0, 0.01, 720), n)["status"] == "confirmed" for _ in range(n))
+    assert confirmed <= 1  # Bonferroni candidats × regards : ~alpha au total
+    # vrai edge : confirmé à un checkpoint
+    v = _sequential_watch(0.003 + rng.normal(0, 0.01, 720), n)
+    assert v["status"] == "confirmed" and v["fwd_t"] >= v["z_required"]
+    # perdant : échoue au premier checkpoint
+    assert _sequential_watch(-0.002 + rng.normal(0, 0.01, 720), n)["status"] == "failed"
+    # avant le premier checkpoint : aucun jugement
+    early = watch_verdict(0.01 + rng.normal(0, 0.01, 119), n, 120, 720, 0.05)
+    assert early["status"] == "watching" and early["checkpoint"] == 0 and early["fwd_t"] is None
+    # au-delà d'un checkpoint, seules les k·min_bars premières barres comptent
+    r = rng.normal(0, 0.01, 300)
+    a = watch_verdict(r, n, 120, 720, 0.05)
+    b = watch_verdict(np.r_[r[:240], r[240:] + 1.0], n, 120, 720, 0.05)
+    assert a["checkpoint"] == 2 and a["fwd_t"] == b["fwd_t"]
+
+
+def test_watchlist_judges_only_bars_after_freeze(make_config):
+    import pandas as pd
+    from edgerunner.evaluation import mean_tstat
+    cfg = make_config(symbols=["MOM_A", "RW_A"], hypotheses_per_cycle=200,
+                      watchlist={"min_dsr": 0.0, "min_bars": 50, "max_bars": 500, "max_size": 20})
+    clock = {"t": 1_700_000_000.0}
+    src = SyntheticSource(end="2022-12-31", n_max=4000, phi=0.2)
+    p = Pipeline(cfg, sources={"synthetic": src}, clock=lambda: clock["t"], sleep=lambda s: None)
+    out = p.run_cycle()
+    assert out["watch"]["added"] > 0
+    first = {r["hyp_id"]: r for r in p.store.watchlist(limit=100)}
+    for hid, r in first.items():
+        res = p.store.get_result(hid)
+        assert res["verdict"] in ("rejected", "rejected_oos") and r["frozen_end"] == res["data_end"]
+        assert r["status"] == "watching" and r["fwd_bars"] == 0
+
+    src.end = pd.Timestamp("2023-12-31", tz="UTC")
+    clock["t"] += 24 * 3600
+    p.run_cycle()
+    after = {r["hyp_id"]: r for r in p.store.watchlist(limit=1000)}
+    checked = 0
+    for hid, r0 in first.items():
+        r = after[hid]
+        assert r["frozen_end"] == r0["frozen_end"], "la date de gel ne bouge jamais"
+        assert r["fwd_bars"] > 200 and r["checkpoint"] >= 1
+        ds, bt = p.backtest_hypothesis(p.store.get_hypothesis(hid))
+        fwd = bt.returns[bt.returns.index > pd.Timestamp(r["frozen_end"])].to_numpy()
+        assert len(fwd) == r["fwd_bars"]
+        seg = fwd[: r["checkpoint"] * 50]
+        assert r["fwd_t"] is not None and np.isfinite(r["fwd_t"])
+        assert np.sign(r["fwd_t"]) == np.sign(mean_tstat(seg, 0)) or abs(seg.mean()) < 1e-9
+        checked += 1
+    assert checked == len(first)
+    p.store.close()
+
+
+def test_new_families_registered():
+    for name in ("gap_reversion", "high_proximity", "atr_breakout", "month_of_year"):
+        assert name in FAMILIES
+    assert FAMILIES["month_of_year"].calendar
+    assert not FAMILIES["gap_reversion"].valid_for_asset({"k": 1.0, "hold": 1, "mode": "long_short"},
+                                                        {"asset_class": "crypto"})

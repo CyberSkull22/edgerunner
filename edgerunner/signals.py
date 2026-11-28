@@ -208,6 +208,48 @@ def trend_low_vol(df: pd.DataFrame, lookback: int, window: int, **_) -> pd.Serie
     return _out(np.where(rv < med, trend, 0.0), df.index)
 
 
+def gap_reversion(df: pd.DataFrame, k: float, hold: int, mode: str = "long_short", **_) -> pd.Series:
+    """Fade des gaps de nuit : si l'ouverture de t s'écarte de la clôture de t-1 de plus de
+    k écarts-types (vol des rendements 20 barres, connue à t-1), on prend la position
+    inverse du gap à la clôture de t, tenue `hold` barres."""
+    prev = df["close"].shift(1)
+    gap = df["open"] / prev - 1.0
+    vol = df["close"].pct_change(fill_method=None).rolling(20, min_periods=20).std().shift(1)
+    trig = np.where(gap.abs() > k * vol, -np.sign(gap), np.nan)
+    pos = pd.Series(trig, index=df.index).ffill(limit=max(hold - 1, 0)) if hold > 1 else pd.Series(trig, index=df.index)
+    return _apply_mode(_out(pos.fillna(0.0), df.index), mode)
+
+
+def high_proximity(df: pd.DataFrame, window: int, threshold: float, mode: str = "long_short", **_) -> pd.Series:
+    """Proximité du plus haut (George & Hwang) : long quand la clôture est à moins de
+    (1 - threshold) du plus haut des `window` barres, short quand elle est aussi près du plus bas."""
+    c = df["close"]
+    hi = df["high"].rolling(window, min_periods=window).max()
+    lo = df["low"].rolling(window, min_periods=window).min()
+    near_hi = (c >= threshold * hi).to_numpy()
+    near_lo = (c * threshold <= lo).to_numpy()
+    return _apply_mode(_out(np.where(near_hi, 1.0, np.where(near_lo, -1.0, 0.0)), df.index), mode)
+
+
+def atr_breakout(df: pd.DataFrame, window: int, k: float, mode: str = "long_short", **_) -> pd.Series:
+    """Canal de Keltner : entrée quand la clôture sort de EMA ± k·ATR (de la barre précédente),
+    sortie au retour sur l'EMA."""
+    c = df["close"]
+    prev = c.shift(1)
+    tr = pd.concat([df["high"] - df["low"], (df["high"] - prev).abs(), (df["low"] - prev).abs()], axis=1).max(axis=1)
+    atr = tr.ewm(span=window, adjust=False, min_periods=window).mean().shift(1)
+    mid = c.ewm(span=window, adjust=False, min_periods=window).mean().shift(1)
+    up, dn = mid + k * atr, mid - k * atr
+    pos = _hysteresis(c > up, c < mid, c < dn, c > mid)
+    return _apply_mode(_out(pos, df.index), mode)
+
+
+def month_of_year(df: pd.DataFrame, month: int, direction: int = 1, **_) -> pd.Series:
+    """Saisonnalité mensuelle : exposé (direction) pendant le mois `month` de la barre suivante."""
+    nxt = _next_bar_ts(df.index)
+    return _out(np.where(nxt.month == month, float(direction), 0.0), df.index)
+
+
 def align_leader(target_index: pd.DatetimeIndex, leader_close: pd.Series) -> pd.Series:
     """Aligne la série du leader sur l'index cible en n'utilisant que des barres
     STRICTEMENT antérieures (évite le look-ahead entre fuseaux / heures de clôture)."""
@@ -354,6 +396,18 @@ FAMILIES: dict[str, Family] = {
                "Exposition conditionnée au régime de volatilité"),
         Family("trend_low_vol", trend_low_vol, {"lookback": [10, 20, 60, 120], "window": [10, 20, 60]},
                "Momentum actif seulement en volatilité basse"),
+        Family("gap_reversion", gap_reversion,
+               {"k": [0.5, 1.0, 1.5, 2.0], "hold": [1, 3, 5], "mode": MODES},
+               "Fade des gaps de nuit (ouverture vs clôture précédente, en écarts-types)",
+               timeframes=("1d",), asset_constraint=lambda p, a: a.get("asset_class") != "crypto"),
+        Family("high_proximity", high_proximity,
+               {"window": [60, 120, 250], "threshold": [0.9, 0.95, 0.98], "mode": MODES},
+               "Proximité du plus haut / plus bas sur N barres (ancrage, George & Hwang)"),
+        Family("atr_breakout", atr_breakout,
+               {"window": [10, 20, 50], "k": [1.0, 1.5, 2.0, 3.0], "mode": MODES},
+               "Cassure de canal de Keltner (EMA ± k·ATR), sortie sur l'EMA"),
+        Family("month_of_year", month_of_year, {"month": list(range(1, 13)), "direction": [1, -1]},
+               "Saisonnalité mois de l'année", timeframes=("1d",), calendar=True),
         Family("lead_lag", lead_lag, {"lookback": [1, 2, 5, 20], "direction": [1, -1]},
                "Signal issu d'un autre actif (leader) décalé", needs_leader=True),
         Family("feature_regime", feature_regime,

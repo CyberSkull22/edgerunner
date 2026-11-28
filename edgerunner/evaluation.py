@@ -3,8 +3,8 @@
 Garde-fous statistiques contre les faux positifs :
 1. Split in-sample / out-of-sample (les derniers `oos_fraction` ne servent qu'à valider).
 2. Deflated Sharpe Ratio (Bailey & López de Prado, 2014) : corrige le Sharpe IS
-   pour le nombre d'essais déjà effectués sur l'actif (multiple testing) et la
-   non-normalité des rendements.
+   pour le nombre EFFECTIF d'essais indépendants de la cellule (actif × famille, mesuré
+   par la corrélation entre variantes, cf. `effective_trials`) et la non-normalité.
 3. t-stat de l'alpha vs buy & hold (erreurs Newey-West, robustes à l'autocorrélation
    créée par les positions tenues plusieurs barres) : un edge ne doit pas être juste du beta.
 4. Cohérence sous-périodes : l'edge doit être profitable sur la majorité des
@@ -30,7 +30,8 @@ from .config import Thresholds
 
 EULER_GAMMA = 0.5772156649015329
 
-VERDICTS = ("validated", "rejected_oos", "rejected", "insufficient", "decayed")
+# probation = passe tous les contrôles SAUF le FDR global : suivi en paper, pas compté comme edge
+VERDICTS = ("validated", "probation", "rejected_oos", "rejected", "insufficient", "decayed")
 
 
 def sharpe_pp(r: pd.Series | np.ndarray) -> float:
@@ -152,6 +153,68 @@ def alpha_tstat(strat: np.ndarray, asset: np.ndarray, lags: int | None = None) -
         cov = xtx_inv @ S @ xtx_inv * (n / max(n - 2, 1))
     se = math.sqrt(max(cov[0, 0], 1e-30))
     return float(beta[0] / se)
+
+
+def meff_li_ji(corr: np.ndarray) -> float:
+    """Nombre effectif de tests indépendants d'une matrice de corrélation (Li & Ji, 2005) :
+    somme sur les valeurs propres |λ| de 1{|λ|>=1} + (|λ| - floor|λ|). Vaut k pour k séries
+    indépendantes, 1 pour k copies d'une même série."""
+    c = np.nan_to_num(np.asarray(corr, float), nan=0.0)
+    if c.ndim != 2 or c.shape[0] == 0:
+        return 0.0
+    np.fill_diagonal(c, 1.0)
+    ev = np.abs(np.linalg.eigvalsh((c + c.T) / 2.0))
+    return float(np.sum((ev >= 1.0) + (ev - np.floor(ev))))
+
+
+def effective_trials(R: np.ndarray, n_total: int, rng: np.random.Generator | None = None,
+                     reps: int = 6) -> float:
+    """Nombre effectif d'essais indépendants d'une cellule de `n_total` variantes, estimé à
+    partir d'un échantillon de K variantes (colonnes de R = rendements IS).
+
+    Les variantes d'une grille (paramètres voisins, overlays, leaders corrélés) sont très
+    corrélées : les compter comme `n_total` essais indépendants surestime le Sharpe maximal
+    attendu sous H0 et rend le DSR aveugle. On mesure M_eff (Li & Ji) sur des sous-échantillons
+    de taille croissante, on ajuste une loi M_eff(k) = a·k^b (0 <= b <= 1) et on extrapole à
+    `n_total`. La croissance réelle sature plus vite qu'une loi puissance : l'extrapolation
+    SURESTIME N_eff, donc le DSR reste du côté prudent."""
+    n_total = max(int(n_total), 1)
+    R = np.asarray(R, float)
+    if R.ndim != 2:
+        return float(n_total)
+    R = R[:, np.nanstd(R, axis=0) > 1e-12]
+    K = R.shape[1]
+    if K < 8:  # échantillon trop pauvre pour mesurer : on garde le compte brut (prudent)
+        return float(n_total)
+    with np.errstate(invalid="ignore", divide="ignore"):
+        C = np.corrcoef(R.T)
+    full = meff_li_ji(C)
+    if n_total <= K:
+        return float(min(n_total, max(full, 1.0)))
+    rng = rng if rng is not None else np.random.default_rng(0)
+    sizes = sorted({max(4, K // 8), max(4, K // 4), max(4, K // 2)}) + [K]
+    ms = []
+    for k in sizes:
+        if k >= K:
+            ms.append(full)
+        else:
+            ms.append(float(np.mean([meff_li_ji(C[np.ix_(ix, ix)])
+                                     for ix in (rng.choice(K, k, replace=False) for _ in range(reps))])))
+    b = float(np.clip(np.polyfit(np.log(sizes), np.log(np.maximum(ms, 1.0)), 1)[0], 0.0, 1.0))
+    return float(np.clip(full * (n_total / K) ** b, max(full, 1.0), n_total))
+
+
+def rescale_dsr(psr: float | None, sr_pp: float | None, n_trials: float, var_trials: float) -> float | None:
+    """Recalcule un DSR pour un autre nombre d'essais SANS refaire le backtest : le PSR
+    (benchmark 0) stocké donne z0 = SR·sqrt(n-1)/sqrt(denom), d'où le facteur d'échelle ;
+    seul le benchmark E[max SR] change."""
+    if psr is None or sr_pp is None or not np.isfinite(sr_pp) or sr_pp <= 0 or var_trials is None:
+        return None
+    z0 = float(stats.norm.ppf(min(max(float(psr), 1e-300), 1 - 1e-16)))
+    if z0 <= 0:
+        return None
+    scale = z0 / sr_pp
+    return float(stats.norm.cdf((sr_pp - expected_max_sharpe(int(round(n_trials)), var_trials)) * scale))
 
 
 def bh_cutoff(pvals, q: float, m: int | None = None) -> float:
@@ -284,6 +347,60 @@ def evaluate(bt: BacktestResult, ppy: float, n_trials: int, var_trials: float | 
         score = max(0.0, is_m["sharpe"]) * dsr * consistency * 0.1
     split_ts = bt.returns.index[split] if split < n else None
     return Evaluation(verdict, float(score), metrics, split_ts)
+
+
+def mean_tstat(r: np.ndarray, lags: int | None = None) -> float:
+    """t-stat de la moyenne des rendements (H0 : moyenne nulle), erreur Newey-West."""
+    r = np.asarray(r, float)
+    r = r[np.isfinite(r)]
+    if len(r) < 10 or np.std(r) < 1e-12:
+        return 0.0
+    n = len(r)
+    u = r - r.mean()
+    L = newey_west_lags(n) if lags is None else int(lags)
+    s = float(u @ u) / n
+    for l in range(1, min(L, n - 1) + 1):
+        s += 2.0 * (1.0 - l / (L + 1.0)) * float(u[l:] @ u[:-l]) / n
+    return float(r.mean() / math.sqrt(max(s, 1e-30) / n))
+
+
+def watch_threshold(n_watched: int, n_looks: int, alpha: float) -> float:
+    """z unilatéral exigé d'un candidat : Bonferroni sur tous les candidats jamais suivis ET
+    sur les regards successifs (checkpoints) : P(au moins une fausse confirmation) <= alpha."""
+    m = max(int(n_watched), 1) * max(int(n_looks), 1)
+    return float(stats.norm.ppf(1.0 - alpha / m))
+
+
+def watch_verdict(fwd_returns: np.ndarray, n_watched: int, min_bars: int, max_bars: int,
+                  alpha: float, holding: float = 1.0) -> dict:
+    """Juge un candidat de la watchlist sur ses rendements FORWARD (postérieurs au gel).
+
+    On ne regarde qu'aux checkpoints k·min_bars (k = 1..K, K = max_bars // min_bars) et sur
+    exactement les k·min_bars premières barres forward : le nombre de regards est fixé
+    d'avance, donc la correction est exacte. Verdicts : watching, confirmed (t >= z),
+    failed (rendement forward négatif à un checkpoint), expired (dernier checkpoint passé)."""
+    r = np.asarray(fwd_returns, float)
+    n_looks = max(1, max_bars // min_bars)
+    k = min(len(r) // min_bars, n_looks)
+    z = watch_threshold(n_watched, n_looks, alpha)
+    out = {"fwd_bars": int(len(r)), "checkpoint": int(k), "z_required": z, "fwd_t": None, "fwd_sharpe": None}
+    if k == 0:
+        out["status"] = "watching"
+        return out
+    seg = r[: k * min_bars]
+    t = mean_tstat(seg, newey_west_lags(len(seg), holding))
+    sd = float(np.std(seg, ddof=1)) if len(seg) > 1 else 0.0
+    out["fwd_t"] = t
+    out["fwd_sharpe_pp"] = float(seg.mean() / sd) if sd > 1e-12 else 0.0
+    if t >= z:
+        out["status"] = "confirmed"
+    elif t < 0:
+        out["status"] = "failed"
+    elif k >= n_looks:
+        out["status"] = "expired"
+    else:
+        out["status"] = "watching"
+    return out
 
 
 def forward_metrics(bt: BacktestResult, frozen_end: pd.Timestamp, ppy: float) -> dict:

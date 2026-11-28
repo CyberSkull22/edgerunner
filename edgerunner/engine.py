@@ -7,17 +7,19 @@ backtesté avec exactement les mêmes conventions (exécution, coûts, portage d
 
 from __future__ import annotations
 
+import numpy as np
+
 from .backtest import BacktestResult, run_backtest
 from .config import Settings
-from .evaluation import evaluate
+from .evaluation import effective_trials, evaluate
 from .processing import Dataset
 from .signals import generate_signal, uses_close_execution
 
 # Champs de `metrics` conservés pour un résultat non retenu (le reste est recalculable et
 # pèserait ~1,5 Ko par ligne sur des centaines de milliers de rejets).
-_COMPACT_KEYS = ("checks", "dsr", "psr", "alpha_t", "consistency", "n_trials", "var_trials",
+_COMPACT_KEYS = ("checks", "dsr", "psr", "alpha_t", "consistency", "n_trials", "n_trials_raw", "var_trials",
                  "split_ts", "reason", "bh_cutoff")
-_KEEP_FULL = {"validated", "rejected_oos", "decayed"}
+_KEEP_FULL = {"validated", "probation", "rejected_oos", "decayed"}
 
 
 def backtest_hypothesis(hyp: dict, ds: Dataset, leader_df, s: Settings, asset_class: str) -> BacktestResult:
@@ -76,3 +78,31 @@ def compact_metrics(res: dict) -> dict:
     if isinstance(m.get("oos"), dict):
         small["oos"] = {"sharpe": m["oos"].get("sharpe")}
     return {**res, "metrics": small}
+
+
+def cell_effective_trials(asset_key: str, family: str, samples: list[dict], get_ds, s: Settings,
+                          asset_class: str, n_total: int, seed: int) -> dict:
+    """N effectif d'une cellule (actif, famille) : backteste un échantillon de variantes
+    (`samples` = [{"params", "leader_key"}]) et mesure la corrélation de leurs rendements IS.
+    `get_ds(key)` renvoie le Dataset d'un actif (ou None)."""
+    ds = get_ds(asset_key)
+    if ds is None or len(ds) < s.min_bars:
+        return {"n_eff": float(n_total), "n_total": int(n_total), "sample": 0}
+    split = int(len(ds) * (1 - s.oos_fraction))
+    cols = []
+    for h in samples:
+        leader = None
+        if h.get("leader_key"):
+            lds = get_ds(h["leader_key"])
+            if lds is None:
+                continue
+            leader = lds.df
+        try:
+            bt = backtest_hypothesis({"family": family, "params": h["params"]}, ds, leader, s, asset_class)
+        except Exception:
+            continue
+        cols.append(bt.returns.to_numpy()[:split])
+    if not cols:
+        return {"n_eff": float(n_total), "n_total": int(n_total), "sample": 0}
+    n_eff = effective_trials(np.column_stack(cols), n_total, np.random.default_rng(seed))
+    return {"n_eff": float(n_eff), "n_total": int(n_total), "sample": len(cols)}

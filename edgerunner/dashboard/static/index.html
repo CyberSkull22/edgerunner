@@ -48,7 +48,7 @@ tr.new{animation:flash 2.5s ease-out}
 @keyframes flash{0%{background:color-mix(in srgb,var(--ok) 35%,transparent)}100%{background:transparent}}
 .mono{font-family:var(--mono);font-size:12px}
 .tag{display:inline-block;padding:1px 7px;border-radius:6px;font-size:11px;background:var(--chip);color:var(--muted)}
-.v-validated,.v-alive{color:var(--ok)}.v-rejected_oos{color:var(--warn)}.v-decayed,.v-dead{color:var(--bad)}.v-rejected,.v-insufficient{color:var(--muted)}
+.v-validated,.v-alive{color:var(--ok)}.v-probation{color:var(--warn)}.v-rejected_oos{color:var(--warn)}.v-decayed,.v-dead{color:var(--bad)}.v-rejected,.v-insufficient{color:var(--muted)}
 .v-passing{color:var(--ok)}.v-failing,.v-closed{color:var(--bad)}.v-inconclusive{color:var(--warn)}.v-warming{color:var(--muted)}
 .kpi.paper .v{color:var(--accent)}
 .pos{color:var(--ok)}.neg{color:var(--bad)}
@@ -124,7 +124,9 @@ select,button{background:var(--chip);color:var(--ink);border:1px solid var(--lin
       <h2>
         <div class="tabs" id="tabs">
           <button class="tab on" data-t="alive">Edges vivants<span class="c" id="c-alive">0</span></button>
+          <button class="tab" data-t="probation" title="Passent tous les contrôles sauf le FDR global : suivis en paper, pas comptés comme edges">Probation<span class="c" id="c-probation">0</span></button>
           <button class="tab" data-t="paper">Paper<span class="c" id="c-paper">0</span></button>
+          <button class="tab" data-t="watch" title="Quasi-edges figés à leur date d'évaluation, jugés seulement sur les barres arrivées après (vrai test hors échantillon)">Hors échantillon<span class="c" id="c-watch">0</span></button>
           <button class="tab" data-t="grave">Cimetière<span class="c" id="c-grave">0</span></button>
           <button class="tab" data-t="near">Quasi-edges<span class="c" id="c-near">0</span></button>
           <button class="tab" data-t="all">Tous</button>
@@ -191,16 +193,17 @@ async function loadSummary(){
   setKpi("rate", tested ? 100 * ((reg.alive || 0) + (reg.dead || 0)) / tested : 0);
   setKpi("series", summary.assets.with_data);
   if (lc.duration_s != null) setKpi("cycle_s", lc.duration_s);
-  $("#s-alive").textContent = `${int((reg.alive || 0) + (reg.dead || 0))} validés depuis le début`;
+  $("#s-alive").textContent = `${int((reg.alive || 0) + (reg.dead || 0))} validés depuis le début · ${int(reg.probation || 0)} en probation`;
   $("#s-grave").textContent = `${int(reg.dead || 0)} edges morts`;
   $("#s-tested").textContent = `${int(h.pending || 0)} en file · ${int(h.error || 0)} erreurs`;
   $("#s-rate").textContent = `${int(v.rejected_oos || 0)} échouent en OOS`;
   $("#s-series").textContent = `${int(summary.assets.bars)} barres · ${summary.assets.failing} en échec`;
   $("#s-cycle").textContent = lc.evaluate ? `${int(lc.evaluate.evaluated)} évaluées` : "";
   $("#tput").textContent = `${summary.throughput_per_min.toFixed(0)} hyp/min`;
-  $("#c-alive").textContent = int(reg.alive || 0); $("#c-grave").textContent = int(reg.buried || 0);
+  $("#c-alive").textContent = int(reg.alive || 0); $("#c-probation").textContent = int(reg.probation || 0); $("#c-grave").textContent = int(reg.buried || 0);
   $("#c-near").textContent = int(v.rejected_oos || 0);
   const pp = summary.paper || {};
+  const wl = summary.watchlist || {}; $("#c-watch").textContent = int((wl.watching || 0) + (wl.confirmed || 0));
   setKpi("paper", pp.open || 0); $("#c-paper").textContent = int(pp.open || 0);
   $("#s-paper").textContent = `${int(pp.open_passing || 0)} passent · ${int(pp.open_failing || 0)} échouent · ${int(pp.closed || 0)} clos`;
   $("#failing").textContent = summary.assets.failing ? `${summary.assets.failing} en échec` : "OK";
@@ -230,7 +233,8 @@ async function loadEvents(){
   const newIds = new Set();
   if (lastEventId != null) for (const e of events) if (e.id > lastEventId) {
     newIds.add(e.id);
-    if (e.message.startsWith("EDGE validé")) toast("Nouvel edge validé", e.message.replace("EDGE validé: ", ""));
+    if (e.message.startsWith("EDGE validé")) toast("Nouvel edge validé", e.message.replace(/^EDGE validé[^:]*: /, ""));
+    else if (e.message.startsWith("En probation")) toast("Candidat en probation", e.message.replace(/^En probation[^:]*: /, ""));
     else if (e.message.startsWith("Edge mort")) toast("Edge enterré au cimetière", e.message.replace(/^Edge mort /, ""), "died");
     else if (e.message.startsWith("Edge ressuscité")) toast("Edge ressuscité", e.message.replace("Edge ressuscité: ", ""));
     else if (e.message.startsWith("Paper ouvert")) toast("Edge envoyé en paper trading", e.message.replace("Paper ouvert: ", ""));
@@ -246,8 +250,12 @@ async function loadEvents(){
 const COLS = {
   alive: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["last_score","Score","n"],["first_is_sharpe","SR IS","n"],
           ["first_oos_sharpe","SR OOS","n"],["fwd_sharpe","SR fwd","n"],["fwd_bars","Barres fwd","n"],["validated_at","Validé le"]],
-  paper: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["verdict","Verdict paper"],["paper_ret","Rend.","n"],
+  probation: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["last_score","Score","n"],["first_is_sharpe","SR IS","n"],
+          ["first_oos_sharpe","SR OOS","n"],["first_dsr","DSR","n"],["fwd_sharpe","SR fwd","n"],["fwd_bars","Barres fwd","n"],["validated_at","Entré le"]],
+  paper: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["edge_status","Statut"],["verdict","Verdict paper"],["paper_ret","Rend.","n"],
           ["sharpe","SR paper","n"],["n_bars","Barres","n"],["max_dd","MaxDD","n"],["position","Position","n"],["opened_at","Ouvert le"]],
+  watch: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["status","Statut"],["is_dsr","DSR IS","n"],["frozen_end","Gelé le"],
+          ["fwd_bars","Barres fwd","n"],["fwd_sharpe","SR fwd","n"],["fwd_t","t fwd","n"],["z_required","t exigé","n"]],
   grave: [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["cause","Cause"],["lifetime_days","Vie","n"],
           ["first_is_sharpe","SR IS init.","n"],["fwd_sharpe","SR fwd","n"],["died_at","Mort le"]],
   near:  [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["is_sharpe","SR IS","n"],["oos_sharpe","SR OOS","n"],
@@ -255,17 +263,21 @@ const COLS = {
   all:   [["symbol","Actif"],["family","Famille"],[null,"Paramètres"],["verdict","Verdict"],["score","Score","n"],["is_sharpe","SR IS","n"],
           ["oos_sharpe","SR OOS","n"],["dsr","DSR","n"],["alpha_t","α t","n"],["n_trades","Trades","n"],["max_dd","MaxDD","n"]],
 };
-const DEFAULT_SORT = {alive: "last_score", paper: "opened_at", grave: "died_at", near: "oos_sharpe", all: "score"};
+const DEFAULT_SORT = {alive: "last_score", probation: "last_score", paper: "opened_at", watch: "fwd_t", grave: "died_at", near: "oos_sharpe", all: "score"};
+const STATUS = {alive: "edge", probation: "probation", dead: "mort", dropped: "abandonné"};
+const WATCH = {watching: "en suivi", confirmed: "confirmé", failed: "échoué", expired: "expiré"};
 const PAPER_CLOSE = {edge_dead: "clos : edge mort", max_dd: "coupé : drawdown", disabled: "clos"};
 async function loadTable(){
   const cls = $("#fclass").value;
   let data;
   if (tab === "alive") data = await j("/api/registry?status=alive");
+  else if (tab === "probation") data = await j("/api/registry?status=probation");
   else if (tab === "grave") data = await j("/api/graveyard");
+  else if (tab === "watch") data = await j("/api/watchlist");
   else if (tab === "paper") data = (await j("/api/paper")).map(b => ({...b, _book: b.id, id: undefined, paper_ret: b.equity - 1,
     verdict: b.status === "open" ? b.verdict : "closed", close_label: PAPER_CLOSE[b.close_reason] || b.close_reason}));
   else data = await j("/api/edges?" + new URLSearchParams({verdict: tab === "near" ? "rejected_oos" : "", asset_class: cls, limit: 500}));
-  if (cls && (tab === "alive" || tab === "grave" || tab === "paper")) data = data.filter(r => r.asset_class === cls);
+  if (cls && (tab === "alive" || tab === "probation" || tab === "grave" || tab === "paper" || tab === "watch")) data = data.filter(r => r.asset_class === cls);
   const key = tab, ids = new Set(data.map(r => r.hyp_id || r.id));
   const fresh = firstLoad[key] ? new Set([...ids].filter(i => !seen[key].has(i))) : new Set();
   seen[key] = ids; firstLoad[key] = true;
@@ -277,13 +289,18 @@ function cell(k, r){
     case "symbol": return `<b>${esc(r.symbol || r.asset_key)}</b> <span class="tag">${esc(r.timeframe || "")}</span> <span class="tag">${esc(r.asset_class || "")}</span>`;
     case "family": return `<span class="v-${esc(r.verdict || r.status || "")}">${esc(r.family)}</span>`;
     case null: return `<span class="mono">${esc(params(r.params))}${r.leader_key ? " ← " + esc(r.leader_key.split(":")[1]) : ""}</span>`;
+    case "edge_status": return `<span class="v-${esc(r[k])}">${esc(STATUS[r[k]] || r[k] || "—")}</span>`;
     case "verdict": return `<span class="v-${esc(r.verdict)}">${esc(r.close_label || r.verdict)}</span>`;
     case "paper_ret": return `<span class="${sgn(r[k])}">${pct(r[k])}</span>`;
     case "n_bars": return int(r[k]);
     case "position": return `<span class="mono">${r[k] >= 0 ? "+" : ""}${f2(r[k])}</span>`;
     case "opened_at": return `<span class="mono">${date(r[k])}</span>`;
+    case "status": return `<span class="v-${esc(r[k])}">${esc(WATCH[r[k]] || r[k])}</span>`;
+    case "frozen_end": return `<span class="mono">${esc(String(r[k] || "").slice(0, 10))}</span>`;
+    case "fwd_t": return r[k] == null ? "—" : `<span class="${r[k] >= (r.z_required ?? Infinity) ? "pos" : sgn(r[k])}">${f2(r[k])}</span>`;
     case "cause": return `<span class="cause" title="${esc((r.failed_checks || []).join(", "))}">${esc(CAUSES[r.cause] || r.cause)}</span>`;
     case "lifetime_days": return r.lifetime_days < 1 ? (r.lifetime_days * 24).toFixed(1) + " h" : r.lifetime_days.toFixed(1) + " j";
+    case "first_dsr": return f2(r[k]);
     case "validated_at": case "died_at": return `<span class="mono">${date(r[k])}</span>`;
     case "fwd_bars": case "n_trades": return int(r[k]);
     case "max_dd": return pct(r[k]);
@@ -297,8 +314,10 @@ function renderTable(){
   $("#main thead").innerHTML = "<tr>" + cols.map(([key, l, c]) => `<th class="${c || ""} ${key === k ? "sorted" : ""}" data-k="${key ?? ""}">${l}${key === k ? (sortDir < 0 ? " ↓" : " ↑") : ""}</th>`).join("") + "</tr>";
   const sorted = [...rows].sort((a, b) => { const x = a[k], y = b[k];
     if (x == null) return 1; if (y == null) return -1; return (x > y ? 1 : x < y ? -1 : 0) * sortDir; });
-  const empty = {alive: "Aucun edge vivant pour l'instant — la recherche continue.", grave: "Cimetière vide : aucun edge validé n'est encore mort.",
-                 near: "Aucun quasi-edge.", all: "Aucun résultat.",
+  const empty = {alive: "Aucun edge vivant pour l'instant — la recherche continue.",
+                 probation: "Aucun candidat en probation.", grave: "Cimetière vide : aucun edge validé n'est encore mort.",
+                 near: "Aucun quasi-edge.",
+                 watch: "Watchlist vide : elle se remplit avec les meilleurs recalés à chaque cycle.", all: "Aucun résultat.",
                  paper: "Aucun portefeuille paper : il s'en ouvre un pour chaque edge validé vivant."}[tab];
   $("#main tbody").innerHTML = sorted.length ? sorted.map(r => `<tr data-id="${esc(r._id)}" class="${r._id === selected ? "sel" : ""} ${r._new ? "new" : ""}">
     ${cols.map(([key, , c]) => `<td class="${c || ""}">${cell(key, r)}</td>`).join("")}</tr>`).join("")
@@ -354,11 +373,11 @@ async function openDetail(id){
   $("#dtitle").textContent = `${h.asset_key} · ${h.family} · ${params(h.params)}${h.leader_key ? " ← " + h.leader_key : ""}`;
   const rows = [
     ["Verdict actuel", `<span class="v-${esc(r.verdict)}">${esc(r.verdict)}</span>`],
-    ["Registre", reg ? `<span class="v-${esc(reg.status)}">${reg.status === "alive" ? "vivant" : "mort"}</span> · validé ${date(reg.validated_at)}` : "jamais validé"],
+    ["Registre", reg ? `<span class="v-${esc(reg.status)}">${{alive: "vivant", probation: "en probation (FDR global non passé)", dead: "mort", dropped: "probation abandonnée"}[reg.status] || reg.status}</span> · entré ${date(reg.validated_at)}` : "jamais validé"],
     ...(d.deaths || []).map((g, i) => [`Mort #${i + 1}`, `${date(g.died_at)} · ${esc(CAUSES[g.cause] || g.cause)}`]),
     ["Score", f2(r.score)], ["Sharpe IS / OOS", `${f2(is.sharpe)} / ${f2(oos.sharpe)}`],
     ["Sharpe forward", fwd.fwd_bars ? `${f2(fwd.fwd_sharpe)} (${fwd.fwd_bars} barres)` : "—"],
-    ["Deflated Sharpe", f2(m.dsr)], ["Essais sur l'actif", int(m.n_trials)], ["α t-stat vs B&H", f2(m.alpha_t)],
+    ["Deflated Sharpe", f2(m.dsr)], ["Essais effectifs / bruts", `${int(m.n_trials)} / ${m.n_trials_raw != null ? int(m.n_trials_raw) : "—"}`], ["α t-stat vs B&H", f2(m.alpha_t)],
     ["Sharpe B&H (IS)", f2(m.bh_is_sharpe)], ["Cohérence sous-périodes", pct(m.consistency)],
     ["Rend. annuel IS / OOS", `${pct(is.ann_return)} / ${pct(oos.ann_return)}`], ["MaxDD IS / OOS", `${pct(is.max_dd)} / ${pct(oos.max_dd)}`],
     ["Trades IS / OOS", `${int(is.n_trades)} / ${int(oos.n_trades)}`], ["Exposition", pct(is.exposure)], ["Hit rate", pct(is.hit_rate)],
@@ -369,7 +388,7 @@ async function openDetail(id){
       ["Paper rend. / SR", `<span class="${sgn(d.paper.equity - 1)}">${pct(d.paper.equity - 1)}</span> / ${f2(d.paper.sharpe)}`],
       ["Paper barres / trades", `${int(d.paper.n_bars)} / ${int(d.paper.n_trades)}`],
       ["Paper MaxDD / position", `${pct(d.paper.max_dd)} / ${f2(d.paper.position)}`],
-    ] : [["Paper trading", reg && reg.status === "alive" ? "ouverture au prochain cycle" : "—"]]),
+    ] : [["Paper trading", reg && (reg.status === "alive" || reg.status === "probation") ? "ouverture au prochain cycle" : "—"]]),
   ];
   $("#dmetrics").innerHTML = rows.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
   drawChart(d.curve);

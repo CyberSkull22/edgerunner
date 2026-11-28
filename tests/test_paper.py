@@ -101,6 +101,31 @@ def test_one_book_per_edge_life(tmp_path):
         assert [r["hyp_id"] for r in todo] == ["h1"] and todo[0]["deaths"] == 1
 
 
+def test_probation_lifecycle(tmp_path):
+    """Probation : suivie en paper, jamais comptée comme edge ; promotion et abandon sans cimetière."""
+    with Store(tmp_path) as st:
+        _setup_edge(st, verdict="probation")
+        assert st.registry_counts().get("alive", 0) == 0 and st.registry_counts()["probation"] == 1
+        assert [r["hyp_id"] for r in st.edges_to_paper()] == ["h1"]
+        args = ("h1", 0, A, "tsmom", "2024-01-01T00:00:00+00:00", 100.0, 1.0, 5.0, 252.0, 5e-4, 1.0)
+        assert st.open_paper_book(*args) is not None
+        assert [b["edge_status"] for b in st.open_paper_books()] == ["probation"]
+        ev = st.complete_hypothesis("h1", {"asset_key": A, "family": "tsmom", "verdict": "validated",
+                                           "metrics": {"checks": {}}}, now=2)
+        assert ev == "promoted" and st.get_registry_entry("h1")["status"] == "alive"
+        assert st.edges_to_paper() == []  # même vie : le portefeuille continue
+        ev = st.complete_hypothesis("h1", {"asset_key": A, "family": "tsmom", "verdict": "probation",
+                                           "metrics": {"checks": {}}}, now=3)
+        assert ev == "demoted" and st.get_registry_entry("h1")["status"] == "probation"
+        ev = st.complete_hypothesis("h1", {"asset_key": A, "family": "tsmom", "verdict": "rejected",
+                                           "metrics": {"checks": {}}}, now=4)
+        assert ev == "dropped" and st.get_registry_entry("h1")["status"] == "dropped"
+        assert st.registry_counts()["buried"] == 0  # pas de cimetière pour une probation
+        ev = st.complete_hypothesis("h1", {"asset_key": A, "family": "tsmom", "verdict": "probation",
+                                           "metrics": {"checks": {}}}, now=5)
+        assert ev == "revived" and [r["deaths"] for r in st.edges_to_paper()] == [1]
+
+
 def _pipeline(make_config, symbols=("MOM_A", "MR_A", "RW_A"), **paper):
     cfg = make_config(symbols=list(symbols), hypotheses_per_cycle=400, revalidate_hours=1e9,
                       paper={"min_bars": 20, **paper})
@@ -121,6 +146,7 @@ def test_pipeline_validated_edges_go_to_paper_and_advance(make_config):
     out = p.run_cycle()
     alive = {r["hyp_id"] for r in p.store.registry("alive")}
     assert alive, "il faut au moins un edge validé"
+    alive |= {r["hyp_id"] for r in p.store.registry("probation")}  # la probation est aussi suivie en paper
     assert out["paper"]["opened"] == len(alive)
     books = p.store.paper_books(status="open")
     assert {b["hyp_id"] for b in books} == alive

@@ -1,4 +1,21 @@
 {
+  "atr_breakout": {
+    "alpha_t": -0.42437688,
+    "consistency": 0.5,
+    "dsr": 0.01113118,
+    "is.max_dd": 0.19313949,
+    "is.n_trades": 42.0,
+    "is.sharpe": -0.10927951,
+    "oos.sharpe": 0.42110703,
+    "params": {
+      "filter": "trend200",
+      "k": 2.0,
+      "mode": "long_only",
+      "window": 50
+    },
+    "score": 0.0,
+    "verdict": "rejected"
+  },
   "day_of_week": {
     "alpha_t": -2.36985665,
     "consistency": 0.0,
@@ -76,6 +93,40 @@
     "score": 0.0,
     "verdict": "rejected"
   },
+  "gap_reversion": {
+    "alpha_t": 0.0,
+    "consistency": 0.0,
+    "dsr": 0.0,
+    "is.max_dd": 0.0,
+    "is.n_trades": 0.0,
+    "is.sharpe": 0.0,
+    "oos.sharpe": 0.0,
+    "params": {
+      "filter": "trend200",
+      "hold": 3,
+      "k": 2.0,
+      "mode": "long_only"
+    },
+    "score": 0.0,
+    "verdict": "insufficient"
+  },
+  "high_proximity": {
+    "alpha_t": -2.00861675,
+    "consistency": 0.0,
+    "dsr": 0.00012207,
+    "is.max_dd": 0.31970859,
+    "is.n_trades": 66.0,
+    "is.sharpe": -0.63486982,
+    "oos.sharpe": 0.42529876,
+    "params": {
+      "filter": "trend200",
+      "mode": "long_only",
+      "threshold": 0.95,
+      "window": 250
+    },
+    "score": 0.0,
+    "verdict": "rejected"
+  },
   "lead_lag": {
     "alpha_t": -0.22949215,
     "consistency": 0.25,
@@ -90,6 +141,22 @@
     },
     "score": 0.0,
     "verdict": "rejected"
+  },
+  "month_of_year": {
+    "alpha_t": -0.59855014,
+    "consistency": 0.75,
+    "dsr": 0.00376459,
+    "is.max_dd": 0.14449903,
+    "is.n_trades": 14.0,
+    "is.sharpe": -0.24235522,
+    "oos.sharpe": -0.54002951,
+    "params": {
+      "direction": -1,
+      "filter": "low_vol",
+      "month": 11
+    },
+    "score": 0.0,
+    "verdict": "insufficient"
   },
   "rsi_reversion": {
     "alpha_t": -1.65784045,

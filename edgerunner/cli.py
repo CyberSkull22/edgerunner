@@ -149,6 +149,25 @@ def cmd_paper(args) -> int:
     return 0
 
 
+def cmd_watchlist(args) -> int:
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    with Store(cfg.settings.data_dir) as st:
+        rows = st.watchlist(status=args.status, limit=10_000)
+    if not args.all and args.status is None:
+        rows = [r for r in rows if r["status"] in ("watching", "confirmed")]
+    if not rows:
+        print("Watchlist vide (elle se remplit avec les meilleurs recalés à chaque cycle).")
+    for r in rows:
+        t = f"{r['fwd_t']:5.2f}" if r.get("fwd_t") is not None else "    —"
+        z = f"{r['z_required']:.2f}" if r.get("z_required") is not None else "—"
+        sr = f"{r['fwd_sharpe']:5.2f}" if r.get("fwd_sharpe") is not None else "    —"
+        print(f"[{r['status']:9s}] {r['asset_key']:28s} {r['family']:20s} {json.dumps(r['params']):45s} "
+              f"gel {str(r['frozen_end'])[:10]}  fwd {r['fwd_bars']:4d} barres  SR {sr}  t {t} (exigé {z})")
+    return 0
+
+
 def cmd_stop(args) -> int:
     from .runner import request_stop_file
 
@@ -251,6 +270,10 @@ def main(argv: list[str] | None = None) -> int:
     pp = sub.add_parser("paper", help="Portefeuilles paper des edges validés (ouverts ; --all pour tous)")
     pp.add_argument("--all", action="store_true")
     pp.set_defaults(fn=cmd_paper)
+    w = sub.add_parser("watchlist", help="Quasi-edges suivis hors échantillon (barres postérieures au gel)")
+    w.add_argument("--all", action="store_true", help="Inclut failed / expired")
+    w.add_argument("--status", choices=["watching", "confirmed", "failed", "expired"])
+    w.set_defaults(fn=cmd_watchlist)
     sub.add_parser("universe", help="Liste l'univers d'actifs").set_defaults(fn=cmd_universe)
     sub.add_parser("compact", help="Allège la base (métriques des rejets) puis VACUUM").set_defaults(fn=cmd_compact)
     rr = sub.add_parser("reset-research", help="Archive la base de recherche et repart à zéro (barres gardées)")

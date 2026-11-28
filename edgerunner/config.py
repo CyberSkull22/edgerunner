@@ -82,6 +82,20 @@ class PaperSettings:
 
 
 @dataclass
+class WatchlistSettings:
+    """Vrai test hors échantillon : les quasi-edges (bon DSR mais recalés) sont figés à la
+    date de leur évaluation, puis jugés UNIQUEMENT sur les barres arrivées après. La sélection
+    n'a jamais vu ces barres, et le seuil (Bonferroni sur tous les candidats jamais suivis)
+    est fixé avant de les voir."""
+    enabled: bool = True
+    max_size: int = 100             # candidats suivis simultanément
+    min_dsr: float = 0.5            # DSR IS minimal pour entrer (les validés ont leur propre forward test)
+    min_bars: int = 120             # barres forward avant tout verdict
+    max_bars: int = 750             # au-delà sans confirmation : 'expired'
+    alpha: float = 0.05             # risque global de fausse confirmation (Bonferroni)
+
+
+@dataclass
 class Settings:
     data_dir: Path
     history_start: str = "2010-01-01"
@@ -110,6 +124,7 @@ class Settings:
     dataset_cache_size: int = 0          # 0 = auto (taille de l'univers + marge)
     thresholds: Thresholds = field(default_factory=Thresholds)
     paper: PaperSettings = field(default_factory=PaperSettings)
+    watchlist: WatchlistSettings = field(default_factory=WatchlistSettings)
 
     def cost_for(self, asset_class: str) -> float:
         """Coût aller simple en bps de notionnel : commission/spread de la classe + slippage."""
@@ -165,10 +180,18 @@ def _build_settings(raw: dict) -> Settings:
     paper_known = {f.name for f in fields(PaperSettings)}
     if set(paper_raw) - paper_known:
         raise ConfigError(f"Paramètres paper inconnus: {sorted(set(paper_raw) - paper_known)}")
+    wl_raw = raw.pop("watchlist", {}) or {}
+    wl_known = {f.name for f in fields(WatchlistSettings)}
+    if set(wl_raw) - wl_known:
+        raise ConfigError(f"Paramètres watchlist inconnus: {sorted(set(wl_raw) - wl_known)}")
     env_dir = os.environ.get("EDGERUNNER_DATA_DIR")
     data_dir = Path(os.path.expanduser(env_dir or raw.pop("data_dir", "~/.edgerunner")))
     raw.pop("data_dir", None)
-    s = Settings(data_dir=data_dir, thresholds=Thresholds(**th_raw), paper=PaperSettings(**paper_raw), **raw)
+    s = Settings(data_dir=data_dir, thresholds=Thresholds(**th_raw), paper=PaperSettings(**paper_raw),
+                 watchlist=WatchlistSettings(**wl_raw), **raw)
+    wl = s.watchlist
+    if wl.max_size < 0 or wl.min_bars < 10 or wl.max_bars < wl.min_bars or not 0 < wl.alpha < 1:
+        raise ConfigError("watchlist : max_size >= 0, min_bars >= 10, max_bars >= min_bars, alpha dans ]0, 1[")
     if not 0.05 <= s.oos_fraction <= 0.6:
         raise ConfigError("oos_fraction doit être entre 0.05 et 0.6")
     if s.min_bars < 100:

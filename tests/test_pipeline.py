@@ -132,8 +132,9 @@ def test_incremental_data_then_revalidation_forward_test(make_config):
     src = SyntheticSource(end="2022-12-31", n_max=4000, phi=0.2)
     p = Pipeline(cfg, sources={"synthetic": src}, clock=lambda: clock["t"], sleep=lambda s: None)
     p.run_cycle()
-    validated = p.store.top_results("validated", limit=500)
-    assert validated, "le momentum planté devrait être validé"
+    # validés ou en probation (FDR global pas encore passé) : les deux ont un forward test
+    validated = p.store.top_results("validated", limit=500) + p.store.top_results("probation", limit=500)
+    assert validated, "le momentum planté devrait passer les critères IS/OOS"
     frozen = {r["hyp_id"]: r["frozen_end"] for r in validated}
     assert all(frozen.values())
 
@@ -146,7 +147,7 @@ def test_incremental_data_then_revalidation_forward_test(make_config):
     for hid, fe in frozen.items():
         r = p.store.get_result(hid)
         assert r["frozen_end"] == fe, "la date de validation ne doit jamais bouger"
-        if r["verdict"] in ("validated", "decayed"):
+        if r["verdict"] in ("validated", "probation", "decayed"):
             assert r["fwd_bars"] and r["fwd_bars"] > 200
     p.store.close()
 
