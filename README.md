@@ -207,6 +207,51 @@ Pour un vrai 24/7 :
   superviseur `run_forever.ps1`) — désactiver la mise en veille.
 - **VPS** : `docker compose up -d` (restart automatique).
 
+### Windows : tâche planifiée
+
+Toutes les commandes se lancent **depuis le dossier du projet** (sinon `-File scripts\...` est introuvable) :
+
+```powershell
+cd C:\chemin\vers\edgerunner
+```
+
+Installer la tâche (une fois, pas besoin de droits admin) — elle démarre à l'ouverture de session :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_windows_task.ps1
+```
+
+Vérifier qu'elle tourne (`Running`) :
+
+```powershell
+Get-ScheduledTask -TaskName EdgeRunner | Select-Object TaskName,State
+```
+
+La (re)lancer sans rouvrir de session — par ex. après un kill externe, que la tâche ne relance pas :
+
+```powershell
+Start-ScheduledTask -TaskName EdgeRunner
+```
+
+L'arrêter proprement (fichier STOP : le superviseur voit le code 0 et ne relance pas) :
+
+```powershell
+python -m edgerunner stop
+```
+
+La désinstaller :
+
+```powershell
+Unregister-ScheduledTask -TaskName EdgeRunner -Confirm:$false
+```
+
+Lancement manuel sans la tâche (dans une fenêtre à garder ouverte) — inutile si la tâche
+tourne déjà : la seconde instance s'arrête aussitôt (code 2) et le port 8050 est occupé :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run_forever.ps1 -Dashboard
+```
+
 ## Tests
 
 | Fichier | Ce qui est garanti |
