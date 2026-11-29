@@ -59,6 +59,29 @@ def test_fresh_heartbeat_of_dead_pid_allows_takeover(make_pipeline):
     assert p.store.get_kv("runner")["pid"] == os.getpid()
 
 
+def test_status_reports_dead_runner(tmp_path, monkeypatch, capsys):
+    """Un heartbeat `running` d'un pid mort s'affiche `dead`, pas `running`."""
+    import json
+
+    from edgerunner.cli import main
+    from edgerunner.storage import Store
+
+    proc = subprocess.Popen([sys.executable, "-c", "pass"])
+    proc.wait()
+    monkeypatch.setenv("EDGERUNNER_DATA_DIR", str(tmp_path / "d"))
+    with Store(tmp_path / "d") as st:
+        st.set_kv("runner", {"state": "running", "pid": proc.pid, "ts": 1.0})
+    assert main(["status"]) == 0
+    runner = json.loads(capsys.readouterr().out)["runner"]
+    assert runner["state"] == "dead" and runner["alive"] is False
+
+    with Store(tmp_path / "d") as st:
+        st.set_kv("runner", {"state": "running", "pid": os.getpid(), "ts": 1.0})
+    assert main(["status"]) == 0
+    runner = json.loads(capsys.readouterr().out)["runner"]
+    assert runner["state"] == "running" and runner["alive"] is True
+
+
 def test_pid_alive():
     assert pid_alive(os.getpid())
     assert pid_alive("pas un pid"), "en cas de doute, on considere le runner vivant"

@@ -87,6 +87,11 @@ def cmd_status(args) -> int:
     with Store(cfg.settings.data_dir) as st:
         hb = st.get_kv("runner") or {}
         age = time.time() - hb.get("ts", 0) if hb else None
+        if hb.get("state") == "running":
+            from .runner import pid_alive
+            hb["alive"] = pid_alive(hb.get("pid"))
+            if not hb["alive"]:
+                hb["state"] = "dead"  # tué sans arrêt propre (kill, fermeture de console, reboot)
         out = {
             "data_dir": str(cfg.settings.data_dir),
             "runner": {**hb, "heartbeat_age_s": round(age, 1) if age is not None else None},

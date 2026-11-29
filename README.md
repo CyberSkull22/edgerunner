@@ -203,8 +203,8 @@ modifie pas le registre.
   base (verdicts obtenus avec d'autres règles) et repart à zéro sans re-télécharger les barres.
 
 Pour un vrai 24/7 :
-- **Windows** : `scripts/install_windows_task.ps1` (tâche planifiée à l'ouverture de session +
-  superviseur `run_forever.ps1`) — désactiver la mise en veille.
+- **Windows** : `scripts/install_windows_task.ps1` (tâche planifiée à l'ouverture de session et
+  toutes les 10 min + superviseur `run_forever.ps1`) — désactiver la mise en veille.
 - **VPS** : `docker compose up -d` (restart automatique).
 
 ### Windows : tâche planifiée
@@ -215,28 +215,46 @@ Toutes les commandes se lancent **depuis le dossier du projet** (sinon `-File sc
 cd C:\chemin\vers\edgerunner
 ```
 
-Installer la tâche (une fois, pas besoin de droits admin) — elle démarre à l'ouverture de session :
+Installer la tâche (une fois, pas besoin de droits admin) — elle démarre à l'ouverture de session,
+puis se relance toutes les 10 min si le runner est mort (`-CheckMinutes N` pour changer) :
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\install_windows_task.ps1
 ```
 
-Vérifier qu'elle tourne (`Running`) :
+Pourquoi le déclencheur périodique : un kill qui emporte aussi le superviseur `run_forever.ps1`
+(fermeture de la console qu'ils partagent, code `0xC000013A`) n'est relancé par personne, et
+l'option « redémarrer en cas d'échec » du Planificateur ne joue que si la tâche échoue à *démarrer*.
+Pas de doublon : une tâche déjà en cours ignore le déclenchement, et un second runner s'arrête (code 2).
+
+Vérifier qu'elle tourne (`Running`) — et `python -m edgerunner status` affiche `"state": "dead"`
+si le dernier runner a été tué sans arrêt propre :
 
 ```powershell
 Get-ScheduledTask -TaskName EdgeRunner | Select-Object TaskName,State
 ```
 
-La (re)lancer sans rouvrir de session — par ex. après un kill externe, que la tâche ne relance pas :
+La (re)lancer tout de suite, sans attendre le prochain déclenchement :
 
 ```powershell
 Start-ScheduledTask -TaskName EdgeRunner
 ```
 
-L'arrêter proprement (fichier STOP : le superviseur voit le code 0 et ne relance pas) :
+L'arrêter durablement (sinon le déclencheur périodique le relance) : désactiver la tâche, puis
+arrêt propre (fichier STOP, le superviseur voit le code 0 et sort) :
+
+```powershell
+Disable-ScheduledTask -TaskName EdgeRunner
+```
 
 ```powershell
 python -m edgerunner stop
+```
+
+La réactiver :
+
+```powershell
+Enable-ScheduledTask -TaskName EdgeRunner
 ```
 
 La désinstaller :
