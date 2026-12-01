@@ -143,14 +143,19 @@ class Runner:
                     stats = self.pipeline.run_cycle(self.should_stop)
                     failures = 0
                     ev = stats.get("evaluate", {})
-                    log.info("Cycle %d: collect=%s research=%s eval=%s reval=%s",
-                             self.cycles + 1, stats.get("collect"), stats.get("research"),
-                             {k: ev.get(k) for k in ("evaluated", "errors")}, stats.get("revalidate"))
+                    log.info("Cycle %d (%ss): collect=%s research=%s eval=%s reval=%s",
+                             self.cycles + 1, stats.get("duration_s"), stats.get("collect"),
+                             stats.get("research"), {k: ev.get(k) for k in ("evaluated", "errors")},
+                             stats.get("revalidate"))
                 except Exception as e:
                     failures += 1
                     log.exception("Cycle en échec")
                     self.store.log_event("error", "runner", f"Cycle en échec ({failures}): {type(e).__name__}: {e}")
                 self.cycles += 1
+                try:
+                    self.store.checkpoint()
+                except Exception as e:  # base occupée : le checkpoint automatique prendra le relais
+                    log.warning("Checkpoint WAL impossible : %s", e)
                 self.heartbeat("idle")
                 if max_cycles is not None and self.cycles >= max_cycles:
                     break

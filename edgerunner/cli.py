@@ -277,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     pp.set_defaults(fn=cmd_paper)
     w = sub.add_parser("watchlist", help="Quasi-edges suivis hors échantillon (barres postérieures au gel)")
     w.add_argument("--all", action="store_true", help="Inclut failed / expired")
-    w.add_argument("--status", choices=["watching", "confirmed", "failed", "expired"])
+    w.add_argument("--status", choices=["watching", "confirmed", "failed", "expired", "pruned"])
     w.set_defaults(fn=cmd_watchlist)
     sub.add_parser("universe", help="Liste l'univers d'actifs").set_defaults(fn=cmd_universe)
     sub.add_parser("compact", help="Allège la base (métriques des rejets) puis VACUUM").set_defaults(fn=cmd_compact)

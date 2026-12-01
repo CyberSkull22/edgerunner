@@ -265,7 +265,7 @@ const COLS = {
 };
 const DEFAULT_SORT = {alive: "last_score", probation: "last_score", paper: "opened_at", watch: "fwd_t", grave: "died_at", near: "oos_sharpe", all: "score"};
 const STATUS = {alive: "edge", probation: "probation", dead: "mort", dropped: "abandonné"};
-const WATCH = {watching: "en suivi", confirmed: "confirmé", failed: "échoué", expired: "expiré"};
+const WATCH = {watching: "en suivi", confirmed: "confirmé", failed: "échoué", expired: "expiré", pruned: "doublon écarté"};
 const PAPER_CLOSE = {edge_dead: "clos : edge mort", max_dd: "coupé : drawdown", disabled: "clos"};
 async function loadTable(){
   const cls = $("#fclass").value;

@@ -525,10 +525,13 @@ class Pipeline:
         recalés (DSR >= watchlist.min_dsr), figés à la fin des données qui ont servi à les
         sélectionner, puis les juge sur les seules barres arrivées APRÈS (cf. watch_verdict)."""
         cfg = self.s.watchlist
-        stats = {"added": 0, "checked": 0, "confirmed": 0, "failed": 0, "expired": 0}
+        stats = {"added": 0, "pruned": 0, "checked": 0, "confirmed": 0, "failed": 0, "expired": 0}
         if not cfg.enabled or cfg.max_size <= 0:
             return stats
         now = self.clock()
+        stats["pruned"] = self.store.prune_watch_duplicates(now)
+        if stats["pruned"]:
+            self.store.log_event("info", "watch", f"Watchlist : {stats['pruned']} doublons de cellule écartés")
         free = cfg.max_size - self.store.watch_count("watching")
         if free > 0:
             cands = [c for c in self.store.watch_candidates(cfg.min_dsr, free * 2) if self._tradable(c["asset_key"])]

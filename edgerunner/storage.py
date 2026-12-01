@@ -74,9 +74,15 @@ CREATE TABLE IF NOT EXISTS results (
     frozen_end TEXT,
     evaluated_at REAL
 );
-CREATE INDEX IF NOT EXISTS idx_res_verdict ON results(verdict, score);
-CREATE INDEX IF NOT EXISTS idx_res_asset ON results(asset_key);
-CREATE INDEX IF NOT EXISTS idx_res_cell ON results(asset_key, family);
+-- Index « couvrants » : les requêtes de chaque cycle et du dashboard se lisent dans l'index
+-- sans toucher aux lignes (la colonne metrics pèse ~1,5 Go sur 3 M résultats). Sans eux,
+-- chaque cycle relisait toute la table plusieurs fois et la durée croissait avec la base.
+CREATE INDEX IF NOT EXISTS idx_res_verdict2 ON results(verdict, score DESC, is_sharpe DESC);
+CREATE INDEX IF NOT EXISTS idx_res_cell2 ON results(asset_key, family, dsr, is_sr_pp);
+CREATE INDEX IF NOT EXISTS idx_res_family ON results(family, verdict, is_sharpe, score);
+CREATE INDEX IF NOT EXISTS idx_res_score ON results(score DESC, is_sharpe DESC);
+CREATE INDEX IF NOT EXISTS idx_res_dsr ON results(dsr);
+CREATE INDEX IF NOT EXISTS idx_res_evaluated ON results(evaluated_at);
 -- Registre des edges : une ligne par edge ayant été validé AU MOINS UNE FOIS.
 -- Jamais supprimé ; le snapshot de validation (first_*) n'est jamais écrasé.
 CREATE TABLE IF NOT EXISTS edge_registry (
@@ -221,6 +227,9 @@ MIGRATIONS = [
     # position détenue AVANT la dernière décision (exécution next_open : porte le gap de nuit)
     ("paper_books", "prev_position", "REAL"),
 ]
+# Remplacés par des index couvrants (cf. SCHEMA) : même préfixe, donc redondants.
+OBSOLETE_INDEXES = ("idx_res_verdict", "idx_res_asset", "idx_res_cell")
+WAL_SIZE_LIMIT = 64 * 1024 * 1024
 RESULT_COLUMNS = [
     "hyp_id", "asset_key", "family", "verdict", "score", "is_sharpe", "is_sr_pp",
     "oos_sharpe", "fwd_sharpe", "fwd_bars", "dsr", "n_trades", "max_dd", "metrics",
@@ -260,12 +269,35 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.execute("PRAGMA busy_timeout=30000")
+        # après un checkpoint complet, le fichier -wal est ramené à cette taille (sinon il garde
+        # sa taille maximale historique, plusieurs centaines de Mo)
+        self.conn.execute(f"PRAGMA journal_size_limit={WAL_SIZE_LIMIT}")
         with self.conn:
+            new_indexes = self._missing_indexes()
             self.conn.executescript(SCHEMA)
             self._migrate()
+            for name in OBSOLETE_INDEXES:
+                self.conn.execute(f"DROP INDEX IF EXISTS {name}")
+        if new_indexes:
+            # statistiques pour que le planificateur choisisse les index couvrants
+            # (analysis_limit : échantillon, quelques secondes même sur des millions de lignes)
+            self.conn.execute("PRAGMA analysis_limit=2000")
+            self.conn.execute("ANALYZE")
         self._event_counter = 0
         self.journal_path = self.data_dir / "edges_journal.jsonl"
         self.reconcile_registry()
+
+    def _missing_indexes(self) -> set[str]:
+        wanted = set(re.findall(r"CREATE INDEX IF NOT EXISTS (\w+)", SCHEMA))
+        have = {r[0] for r in self.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        return wanted - have
+
+    def checkpoint(self) -> tuple[int, int, int]:
+        """Reporte le WAL dans la base sans attendre les lecteurs (PASSIVE). Appelé entre deux
+        cycles : un dashboard ouvert ne doit plus pouvoir faire grossir le WAL indéfiniment.
+        Retourne (busy, frames du WAL, frames reportées)."""
+        row = self.conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        return tuple(row) if row else (0, 0, 0)
 
     def _migrate(self) -> None:
         """Ajoute les colonnes manquantes d'une base créée par une version antérieure."""
@@ -764,22 +796,61 @@ class Store:
 
     # ------------------------------------------------------- watchlist forward-only
     def watch_candidates(self, min_dsr: float, limit: int) -> list[dict]:
-        """Quasi-edges pas encore suivis : recalés (critères IS ou OOS) mais DSR >= min_dsr."""
+        """Quasi-edges pas encore suivis : recalés (critères IS ou OOS) mais DSR >= min_dsr.
+
+        Un seul candidat par cellule (actif × famille), le meilleur DSR, et aucun dans une
+        cellule déjà en suivi : les variantes d'une même cellule sont quasiment le même pari,
+        elles prendraient des places et gonfleraient le seuil Bonferroni pour rien."""
         if limit <= 0:
             return []
-        rows = self._rows(
-            "SELECT r.hyp_id, r.asset_key, r.family, r.dsr, r.data_end, r.metrics FROM results r "
-            "WHERE r.verdict IN ('rejected','rejected_oos') AND r.dsr >= ? AND r.is_sr_pp > 0 "
-            "AND r.data_end IS NOT NULL AND r.hyp_id NOT IN (SELECT hyp_id FROM watchlist) "
-            "ORDER BY r.dsr DESC LIMIT ?", (min_dsr, limit * 4))
-        out = []
-        for r in rows:
-            m = json.loads(r.pop("metrics") or "{}")
-            if (m.get("checks") or {}).get("drawdown", True):
-                out.append(r)
-            if len(out) >= limit:
+        busy = {(r[0], r[1]) for r in self.conn.execute(
+            "SELECT asset_key, family FROM watchlist WHERE status='watching'")}
+        out: list[dict] = []
+        batch, offset, max_scan = max(limit * 20, 500), 0, 50_000
+        while len(out) < limit and offset < max_scan:
+            rows = self._rows(
+                "SELECT r.hyp_id, r.asset_key, r.family, r.dsr, r.data_end, r.metrics FROM results r "
+                # « +r.verdict » : ne pas passer par l'index des verdicts (98 % de rejets, donc
+                # toute la table) mais parcourir idx_res_dsr par DSR décroissant
+                "WHERE +r.verdict IN ('rejected','rejected_oos') AND r.dsr >= ? AND r.is_sr_pp > 0 "
+                "AND r.data_end IS NOT NULL AND r.hyp_id NOT IN (SELECT hyp_id FROM watchlist) "
+                "ORDER BY r.dsr DESC, r.hyp_id LIMIT ? OFFSET ?", (min_dsr, batch, offset))
+            for r in rows:
+                cell = (r["asset_key"], r["family"])
+                if cell in busy:
+                    continue
+                m = json.loads(r.pop("metrics") or "{}")
+                if (m.get("checks") or {}).get("drawdown", True):
+                    busy.add(cell)
+                    out.append(r)
+                    if len(out) >= limit:
+                        break
+            if len(rows) < batch:
                 break
+            offset += batch
         return out
+
+    def prune_watch_duplicates(self, now: float) -> int:
+        """Écarte (statut 'pruned') les doublons de cellule encore en suivi et jamais regardés
+        (checkpoint 0) : on garde le meilleur DSR IS de chaque cellule. Le choix ne dépend que
+        des données IS, jamais des barres forward, et aucun écarté n'a été jugé : les sortir du
+        compte Bonferroni ne crée aucune fausse confirmation."""
+        rows = self.conn.execute(
+            "SELECT hyp_id, asset_key, family, checkpoint FROM watchlist WHERE status='watching' "
+            "ORDER BY checkpoint DESC, is_dsr DESC NULLS LAST, added_at, hyp_id").fetchall()
+        seen: set[tuple[str, str]] = set()
+        drop = []
+        for hyp_id, asset_key, family, checkpoint in rows:
+            cell = (asset_key, family)
+            if cell in seen and checkpoint == 0:
+                drop.append(hyp_id)
+            else:
+                seen.add(cell)
+        if drop:
+            with self.tx() as c:
+                c.executemany("UPDATE watchlist SET status='pruned', decided_at=? "
+                              "WHERE hyp_id=? AND status='watching'", [(now, h) for h in drop])
+        return len(drop)
 
     def add_watch(self, rows: Iterable[dict], now: float) -> int:
         rows = list(rows)
@@ -791,9 +862,11 @@ class Store:
         return len(rows)
 
     def watch_count(self, status: str | None = None) -> int:
+        """Sans statut : candidats comptés dans le Bonferroni (tous sauf les doublons écartés
+        avant d'avoir été regardés)."""
         if status:
             return int(self.conn.execute("SELECT COUNT(*) FROM watchlist WHERE status=?", (status,)).fetchone()[0])
-        return int(self.conn.execute("SELECT COUNT(*) FROM watchlist").fetchone()[0])
+        return int(self.conn.execute("SELECT COUNT(*) FROM watchlist WHERE status<>'pruned'").fetchone()[0])
 
     def watch_counts(self) -> dict[str, int]:
         return {r[0]: int(r[1]) for r in self.conn.execute("SELECT status, COUNT(*) FROM watchlist GROUP BY status")}
@@ -954,9 +1027,12 @@ class Store:
         )
 
     def class_stats(self) -> list[dict]:
+        # deux agrégats lisibles dans les index (comptes par actif ; validés, peu nombreux)
+        # au lieu d'un parcours de toute la table
         return self._rows(
-            "SELECT a.asset_class AS asset_class, COUNT(*) AS tested, "
-            "SUM(CASE WHEN r.verdict='validated' THEN 1 ELSE 0 END) AS validated "
-            "FROM results r JOIN assets a ON a.key=r.asset_key GROUP BY a.asset_class "
+            "SELECT a.asset_class AS asset_class, SUM(t.n) AS tested, SUM(t.v) AS validated FROM ("
+            "SELECT asset_key, COUNT(*) AS n, 0 AS v FROM results GROUP BY asset_key "
+            "UNION ALL SELECT asset_key, 0, COUNT(*) FROM results WHERE verdict='validated' "
+            "GROUP BY asset_key) t JOIN assets a ON a.key=t.asset_key GROUP BY a.asset_class "
             "ORDER BY validated DESC, tested DESC"
         )

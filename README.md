@@ -166,6 +166,10 @@ rien révéler : chaque nouvel essai ne fait qu'ajouter du multiple testing. Ce 
 La **watchlist** donne une seconde chance, honnête, aux quasi-edges (étape `watch`, avant `paper`) :
 - à chaque cycle, les meilleurs recalés (`rejected` / `rejected_oos`, DSR ≥ `watchlist.min_dsr`,
   drawdown OK, actif tradable) entrent jusqu'à `watchlist.max_size` candidats suivis ;
+- **un seul candidat par cellule** (actif × famille), celui au meilleur DSR : les variantes d'une
+  même cellule sont presque le même pari, elles prendraient des places et feraient monter le seuil
+  Bonferroni pour rien. Les doublons déjà suivis mais jamais regardés (avant le 1er checkpoint)
+  sont écartés (`pruned`) et sortent du compte : ce choix ne dépend que des données IS ;
 - chacun est **gelé à `data_end`**, la fin des données qui ont servi à le sélectionner : seules les
   barres postérieures comptent, et la sélection ne les a jamais vues ;
 - jugement uniquement aux checkpoints k·`min_bars` (k = 1…`max_bars`/`min_bars`), sur exactement

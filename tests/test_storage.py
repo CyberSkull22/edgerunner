@@ -113,3 +113,30 @@ def test_concurrent_reader_sees_writes(tmp_path):
     with Store(tmp_path) as writer, Store(tmp_path) as reader:
         writer.insert_hypotheses([_hyp(1)])
         assert reader.hypothesis_counts() == {"pending": 1}
+
+
+def test_old_indexes_replaced_by_covering_ones(tmp_path):
+    """Base créée par une version antérieure : anciens index supprimés, index couvrants créés,
+    et les requêtes de chaque cycle ne lisent plus la table (dont la colonne metrics)."""
+    import sqlite3
+
+    db = sqlite3.connect(tmp_path / "state.db")
+    db.executescript(
+        "CREATE TABLE results (hyp_id TEXT PRIMARY KEY, asset_key TEXT NOT NULL, family TEXT NOT NULL, "
+        "verdict TEXT NOT NULL, score REAL, is_sharpe REAL, is_sr_pp REAL, oos_sharpe REAL, "
+        "fwd_sharpe REAL, fwd_bars INTEGER, dsr REAL, n_trades INTEGER, max_dd REAL, metrics TEXT, "
+        "data_end TEXT, frozen_end TEXT, evaluated_at REAL);"
+        "CREATE INDEX idx_res_verdict ON results(verdict, score);"
+        "CREATE INDEX idx_res_asset ON results(asset_key);"
+        "CREATE INDEX idx_res_cell ON results(asset_key, family);")
+    db.close()
+    with Store(tmp_path) as st:
+        names = {r[0] for r in st.conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        assert not names & {"idx_res_verdict", "idx_res_asset", "idx_res_cell"}
+        assert {"idx_res_cell2", "idx_res_family", "idx_res_dsr", "idx_res_score"} <= names
+        plan = " ".join(r[3] for r in st.conn.execute(
+            "EXPLAIN QUERY PLAN SELECT asset_key, family, MAX(dsr) FROM results "
+            "WHERE dsr IS NOT NULL GROUP BY asset_key, family"))
+        assert "COVERING INDEX" in plan
+        busy, _, _ = st.checkpoint()
+        assert busy == 0
