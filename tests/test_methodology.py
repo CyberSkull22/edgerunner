@@ -377,3 +377,45 @@ def test_new_families_registered():
     assert FAMILIES["month_of_year"].calendar
     assert not FAMILIES["gap_reversion"].valid_for_asset({"k": 1.0, "hold": 1, "mode": "long_short"},
                                                         {"asset_class": "crypto"})
+
+
+def test_watchlist_one_candidate_per_cell(tmp_path):
+    """Un seul quasi-edge suivi par cellule (actif × famille) ; les doublons déjà suivis mais
+    jamais regardés sont écartés et sortent du compte Bonferroni."""
+    import json
+    from edgerunner.storage import Store
+
+    def res(hid, asset, family, dsr):
+        return (hid, asset, family, "rejected", dsr, 0.1, dsr, json.dumps({"checks": {"drawdown": True}}),
+                "2026-11-27")
+
+    rows = [res("a1", "s:A:1d", "tom", 0.90), res("a2", "s:A:1d", "tom", 0.95), res("a3", "s:A:1d", "tom", 0.80),
+            res("b1", "s:A:1d", "vol", 0.70), res("c1", "s:B:1d", "tom", 0.60)]
+    with Store(tmp_path) as st:
+        with st.tx() as c:
+            c.executemany("INSERT INTO results(hyp_id, asset_key, family, verdict, dsr, is_sr_pp, score, metrics, "
+                          "data_end) VALUES(?,?,?,?,?,?,?,?,?)", rows)
+        cands = st.watch_candidates(0.5, 10)
+        assert [c["hyp_id"] for c in cands] == ["a2", "b1", "c1"], "meilleur DSR de chaque cellule"
+        st.add_watch(cands[:1], now=1.0)
+        assert "s:A:1d" not in {(c["asset_key"]) for c in st.watch_candidates(0.5, 10) if c["family"] == "tom"}
+
+        # ancienne watchlist avec doublons : on garde le meilleur DSR, et tout candidat déjà jugé
+        with st.tx() as c:
+            c.execute("DELETE FROM watchlist")
+        st.add_watch([{"hyp_id": h, "asset_key": a, "family": f, "data_end": "2026-11-27", "dsr": d}
+                      for h, a, f, d in [("a1", "s:A:1d", "tom", 0.9), ("a2", "s:A:1d", "tom", 0.95),
+                                         ("a3", "s:A:1d", "tom", 0.8), ("b1", "s:A:1d", "vol", 0.7)]], now=1.0)
+        assert st.watch_count() == 4
+        assert st.prune_watch_duplicates(3.0) == 2
+        status = {r["hyp_id"]: r["status"] for r in st.watchlist(limit=10)}
+        assert status == {"a1": "pruned", "a2": "watching", "a3": "pruned", "b1": "watching"}
+        assert st.watch_count() == 2 and st.watch_count("pruned") == 2
+        # un candidat déjà regardé n'est jamais écarté et garde la cellule
+        with st.tx() as c:
+            c.execute("UPDATE watchlist SET status='watching'")
+        st.update_watch("a1", 5.0, checkpoint=1)
+        assert st.prune_watch_duplicates(6.0) == 2
+        status = {r["hyp_id"]: r["status"] for r in st.watchlist(limit=10)}
+        assert status == {"a1": "watching", "a2": "pruned", "a3": "pruned", "b1": "watching"}
+        assert st.prune_watch_duplicates(4.0) == 0, "idempotent"

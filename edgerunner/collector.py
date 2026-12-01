@@ -25,6 +25,7 @@ from __future__ import annotations
 import io
 import json
 import logging
+import sys
 import time
 import urllib.parse
 import urllib.request
@@ -99,11 +100,14 @@ def series_frame(values: pd.Series) -> pd.DataFrame:
     return normalize_ohlcv(df)
 
 
-USER_AGENT = "edgerunner/0.1 (research pipeline)"
+# Le filtre anti-bot de fred.stlouisfed.org laisse pendre (timeout) les requêtes urllib dont
+# l'UA ne commence pas par un client connu : « edgerunner/0.1 … » seul ou « Mozilla/5.0
+# (compatible; edgerunner) » pendent, « Python-urllib/x.y edgerunner/0.1 » passe (nov. 2026).
+USER_AGENT = f"Python-urllib/{sys.version_info.major}.{sys.version_info.minor} edgerunner/0.1"
 
 
 def http_get(url: str, timeout: float = 30.0) -> str:
-    # sans en-tête Accept, fred.stlouisfed.org laisse la connexion pendre indéfiniment
+    # sans en-tête Accept, fred.stlouisfed.org laisse aussi la connexion pendre indéfiniment
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
     with urllib.request.urlopen(req, timeout=timeout) as resp:  # noqa: S310 (URL https fixe)
         return resp.read().decode("utf-8")

@@ -25,7 +25,7 @@ edgerunner status                   # état JSON + top edges
 edgerunner watchlist                # quasi-edges jugés sur les seules barres postérieures (--all)
 edgerunner compact                  # allège la base (métriques des rejets) + VACUUM
 edgerunner reset-research --yes     # archive la base de recherche, repart à zéro (barres gardées)
-pytest                              # batterie de tests (≈40 s, hors réseau)
+pytest                              # batterie de tests (≈6 min, hors réseau)
 pytest -m live                      # smoke tests sur les vraies API
 ```
 
@@ -58,7 +58,7 @@ features (`feature_*`). Toutes gratuites, sans clé API ni compte.
 | Série | Exemples | Source | Horodatée à… |
 |---|---|---|---|
 | Volatilité | ^VIX, ^VIX9D, ^VIX3M, ^VIX6M, ^VVIX, ^SKEW, ^MOVE | Yahoo | la clôture |
-| Vol implicite par actif | ^OVX → pétrole, ^GVZ → or, ^VXN → Nasdaq, ^RVX → Russell (`targets`) | Yahoo | la clôture |
+| Vol implicite par actif | ^OVX → pétrole, ^GVZ → or, ^VXN → Nasdaq (Yahoo), RVXCLS → Russell (FRED) (`targets`) | Yahoo / FRED | la clôture |
 | Structure par terme / ratios | ^VIX/^VIX3M, HYG/IEF, XLY/XLP, SPY/TLT, CPER/GLD, GLD/SLV, IWM/SPY, EEM/SPY, XLU/SPY, TIP/IEF | `derived` (séries déjà collectées) | la clôture |
 | Macro / taux | T10Y2Y, T10Y3M, BAA10Y, DFII10, T10YIE, DTWEXBGS ; H.15 : DGS5/10/30, DFII5, T5YIE, T5YIFR | FRED (CSV public) | J+1 ouvré |
 | Positionnement COT | spéculateurs nets en % de l'OI, 31 marchés | CFTC (API Socrata) | samedi après la publication du vendredi |
@@ -144,7 +144,10 @@ Le verdict paper est informatif : il ne change pas le statut de l'edge au regist
 Une hypothèse qui passe **tous** les contrôles (IS, DSR, alpha, cohérence, drawdown, OOS) **sauf le FDR
 global** n'est pas un edge : sur des milliers de cellules, il en sort par hasard. Elle reçoit le verdict
 `probation`, entre au registre avec le statut `probation` (non compté dans « Edges vivants ») et
-reçoit un portefeuille paper comme un edge : seule la performance réelle future, que rien n'a pu
+reçoit un portefeuille paper comme un edge, mais **un seul par cellule** (actif × famille, le
+meilleur DSR IS ; aucun si un edge validé de la cellule a déjà le sien, ou si un portefeuille de
+la cellule a été coupé pour drawdown) : les doublons ouverts avant cette règle sont clos
+(`cell_duplicate`). Seule la performance réelle future, que rien n'a pu
 sur-ajuster, tranchera. Elle devient un edge (`promoted`) si elle passe un jour le FDR global ; elle
 est abandonnée (`dropped`, sans passer au cimetière) si un autre contrôle lâche à la revalidation.
 Onglet **Probation** du dashboard.
@@ -166,6 +169,10 @@ rien révéler : chaque nouvel essai ne fait qu'ajouter du multiple testing. Ce 
 La **watchlist** donne une seconde chance, honnête, aux quasi-edges (étape `watch`, avant `paper`) :
 - à chaque cycle, les meilleurs recalés (`rejected` / `rejected_oos`, DSR ≥ `watchlist.min_dsr`,
   drawdown OK, actif tradable) entrent jusqu'à `watchlist.max_size` candidats suivis ;
+- **un seul candidat par cellule** (actif × famille), celui au meilleur DSR : les variantes d'une
+  même cellule sont presque le même pari, elles prendraient des places et feraient monter le seuil
+  Bonferroni pour rien. Les doublons déjà suivis mais jamais regardés (avant le 1er checkpoint)
+  sont écartés (`pruned`) et sortent du compte : ce choix ne dépend que des données IS ;
 - chacun est **gelé à `data_end`**, la fin des données qui ont servi à le sélectionner : seules les
   barres postérieures comptent, et la sélection ne les a jamais vues ;
 - jugement uniquement aux checkpoints k·`min_bars` (k = 1…`max_bars`/`min_bars`), sur exactement
@@ -203,9 +210,72 @@ modifie pas le registre.
   base (verdicts obtenus avec d'autres règles) et repart à zéro sans re-télécharger les barres.
 
 Pour un vrai 24/7 :
-- **Windows** : `scripts/install_windows_task.ps1` (tâche planifiée à l'ouverture de session +
-  superviseur `run_forever.ps1`) — désactiver la mise en veille.
+- **Windows** : `scripts/install_windows_task.ps1` (tâche planifiée à l'ouverture de session et
+  toutes les 10 min + superviseur `run_forever.ps1`) — désactiver la mise en veille.
 - **VPS** : `docker compose up -d` (restart automatique).
+
+### Windows : tâche planifiée
+
+Toutes les commandes se lancent **depuis le dossier du projet** (sinon `-File scripts\...` est introuvable) :
+
+```powershell
+cd C:\chemin\vers\edgerunner
+```
+
+Installer la tâche (une fois, pas besoin de droits admin) — elle démarre à l'ouverture de session,
+puis se relance toutes les 10 min si le runner est mort (`-CheckMinutes N` pour changer) :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\install_windows_task.ps1
+```
+
+Pourquoi le déclencheur périodique : un kill qui emporte aussi le superviseur `run_forever.ps1`
+(fermeture de la console qu'ils partagent, code `0xC000013A`) n'est relancé par personne, et
+l'option « redémarrer en cas d'échec » du Planificateur ne joue que si la tâche échoue à *démarrer*.
+Pas de doublon : une tâche déjà en cours ignore le déclenchement, et un second runner s'arrête (code 2).
+
+Vérifier qu'elle tourne (`Running`) — et `python -m edgerunner status` affiche `"state": "dead"`
+si le dernier runner a été tué sans arrêt propre :
+
+```powershell
+Get-ScheduledTask -TaskName EdgeRunner | Select-Object TaskName,State
+```
+
+La (re)lancer tout de suite, sans attendre le prochain déclenchement :
+
+```powershell
+Start-ScheduledTask -TaskName EdgeRunner
+```
+
+L'arrêter durablement (sinon le déclencheur périodique le relance) : désactiver la tâche, puis
+arrêt propre (fichier STOP, le superviseur voit le code 0 et sort) :
+
+```powershell
+Disable-ScheduledTask -TaskName EdgeRunner
+```
+
+```powershell
+python -m edgerunner stop
+```
+
+La réactiver :
+
+```powershell
+Enable-ScheduledTask -TaskName EdgeRunner
+```
+
+La désinstaller :
+
+```powershell
+Unregister-ScheduledTask -TaskName EdgeRunner -Confirm:$false
+```
+
+Lancement manuel sans la tâche (dans une fenêtre à garder ouverte) — inutile si la tâche
+tourne déjà : la seconde instance s'arrête aussitôt (code 2) et le port 8050 est occupé :
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\run_forever.ps1 -Dashboard
+```
 
 ## Tests
 

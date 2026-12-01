@@ -72,15 +72,18 @@ class Family:
 
 # ----------------------------------------------------------------- helpers
 def _out(values, index) -> pd.Series:
-    s = pd.Series(np.asarray(values, dtype=float), index=index)
-    return s.replace([np.inf, -np.inf], np.nan).fillna(0.0).clip(-1.0, 1.0)
+    # en numpy : Series.clip / replace / fillna coûtent ~1 ms chacun, et _out est appelé à chaque
+    # signal (des milliers de fois par cycle avec la mesure du N effectif d'essais)
+    v = np.array(values, dtype=float)
+    v[~np.isfinite(v)] = 0.0
+    return pd.Series(np.clip(v, -1.0, 1.0), index=index)
 
 
 def _apply_mode(s: pd.Series, mode: str) -> pd.Series:
     if mode == "long_only":
-        return s.clip(lower=0)
+        return pd.Series(np.clip(s.to_numpy(dtype=float), 0.0, None), index=s.index)
     if mode == "short_only":
-        return s.clip(upper=0)
+        return pd.Series(np.clip(s.to_numpy(dtype=float), None, 0.0), index=s.index)
     return s
 
 
@@ -336,6 +339,25 @@ def _realized_vol(df: pd.DataFrame, window: int = 20) -> pd.Series:
     return r.rolling(window, min_periods=window).std()
 
 
+_VOL_CACHE: dict[int, tuple[pd.DataFrame, pd.Series, pd.Series]] = {}
+
+
+def _vol_and_median(df: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
+    """Vol réalisée 20 barres et sa médiane glissante 1 an, mémorisées par DataFrame : les
+    overlays les redemandent pour chaque variante d'une même série (la médiane glissante est
+    l'opération la plus chère). Le cache garde une référence au DataFrame, donc son id ne
+    peut pas être réutilisé par un autre objet tant que l'entrée existe."""
+    hit = _VOL_CACHE.get(id(df))
+    if hit is not None and hit[0] is df:
+        return hit[1], hit[2]
+    rv = _realized_vol(df)
+    med = rv.rolling(250, min_periods=125).median()
+    if len(_VOL_CACHE) >= 16:
+        _VOL_CACHE.pop(next(iter(_VOL_CACHE)))
+    _VOL_CACHE[id(df)] = (df, rv, med)
+    return rv, med
+
+
 def apply_overlays(df: pd.DataFrame, pos: pd.Series, params: dict) -> pd.Series:
     """Applique filtre et dimensionnement (causaux : n'utilisent que l'info jusqu'à t)."""
     flt, sizing = params.get("filter"), params.get("sizing")
@@ -350,8 +372,7 @@ def apply_overlays(df: pd.DataFrame, pos: pd.Series, params: dict) -> pd.Series:
         dn = (c < sma).to_numpy()
         v = np.where(v > 0, np.where(up, v, 0.0), np.where(v < 0, np.where(dn, v, 0.0), 0.0))
     elif flt in ("low_vol", "high_vol"):
-        rv = _realized_vol(df)
-        med = rv.rolling(250, min_periods=125).median()
+        rv, med = _vol_and_median(df)
         low = (rv < med).to_numpy()
         ok = med.notna().to_numpy() & (low if flt == "low_vol" else ~low)
         v = np.where(ok, v, 0.0)
@@ -359,8 +380,7 @@ def apply_overlays(df: pd.DataFrame, pos: pd.Series, params: dict) -> pd.Series:
         raise ValueError(f"filtre inconnu: {flt}")
     if sizing == "voltarget":
         # exposition inversement proportionnelle à la vol réalisée, cible = sa médiane 1 an, plafond 1
-        rv = _realized_vol(df)
-        med = rv.rolling(250, min_periods=125).median()
+        rv, med = _vol_and_median(df)
         scale = (med / rv.replace(0, np.nan)).clip(upper=1.0).to_numpy()
         v = v * np.nan_to_num(scale, nan=0.0)
     elif sizing is not None:

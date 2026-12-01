@@ -87,6 +87,11 @@ def cmd_status(args) -> int:
     with Store(cfg.settings.data_dir) as st:
         hb = st.get_kv("runner") or {}
         age = time.time() - hb.get("ts", 0) if hb else None
+        if hb.get("state") == "running":
+            from .runner import pid_alive
+            hb["alive"] = pid_alive(hb.get("pid"))
+            if not hb["alive"]:
+                hb["state"] = "dead"  # tué sans arrêt propre (kill, fermeture de console, reboot)
         out = {
             "data_dir": str(cfg.settings.data_dir),
             "runner": {**hb, "heartbeat_age_s": round(age, 1) if age is not None else None},
@@ -272,7 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     pp.set_defaults(fn=cmd_paper)
     w = sub.add_parser("watchlist", help="Quasi-edges suivis hors échantillon (barres postérieures au gel)")
     w.add_argument("--all", action="store_true", help="Inclut failed / expired")
-    w.add_argument("--status", choices=["watching", "confirmed", "failed", "expired"])
+    w.add_argument("--status", choices=["watching", "confirmed", "failed", "expired", "pruned"])
     w.set_defaults(fn=cmd_watchlist)
     sub.add_parser("universe", help="Liste l'univers d'actifs").set_defaults(fn=cmd_universe)
     sub.add_parser("compact", help="Allège la base (métriques des rejets) puis VACUUM").set_defaults(fn=cmd_compact)
@@ -281,6 +286,11 @@ def main(argv: list[str] | None = None) -> int:
     rr.set_defaults(fn=cmd_reset_research)
 
     args = p.parse_args(argv)
+    # Sortie redirigée vers un fichier sous Windows : encodage ANSI (cp1252), qui ne connaît pas
+    # « ≥ », « σ »… Un caractère hors table ne doit pas faire planter la commande.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     return args.fn(args)
 
 

@@ -36,6 +36,17 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None, settings: 
                             slippage_bps=0.0, short_cost_annual_bps={"default": 0.0})
     app = FastAPI(title="EdgeRunner", docs_url="/api/docs")
     local = threading.local()  # une connexion SQLite par thread du serveur
+    slow_cache: dict[str, tuple[float, object]] = {}
+
+    def cached(key: str, fn, ttl: float = 60.0):
+        """Agrégats sur toute la table results (millions de lignes) : la page les redemande
+        toutes les 12 s, ils ne bougent qu'à l'échelle du cycle."""
+        hit = slow_cache.get(key)
+        now = time.time()
+        if hit is None or now - hit[0] > ttl:
+            hit = (now, fn())
+            slow_cache[key] = hit
+        return hit[1]
 
     def store() -> Store:
         if getattr(local, "store", None) is None:
@@ -157,11 +168,11 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None, settings: 
 
     @app.get("/api/families")
     def families():
-        return _clean_json(store().family_stats())
+        return _clean_json(cached("families", lambda: store().family_stats()))
 
     @app.get("/api/classes")
     def classes():
-        return _clean_json(store().class_stats())
+        return _clean_json(cached("classes", lambda: store().class_stats()))
 
     @app.get("/api/assets")
     def assets():

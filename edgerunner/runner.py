@@ -27,6 +27,42 @@ class AlreadyRunningError(RuntimeError):
     pass
 
 
+def pid_alive(pid) -> bool:
+    """Le process `pid` existe-t-il encore ? En cas de doute, répond True (prudence)."""
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        # NB : os.kill(pid, 0) TERMINE le process sous Windows — on passe par l'API Win32.
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        handle = k32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED : existe mais protégé
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                return True
+            return code.value == 259  # STILL_ACTIVE
+        finally:
+            k32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return True
+    return True
+
+
 class Runner:
     def __init__(self, pipeline: Pipeline, clock: Callable[[], float] = time.time,
                  sleep: Callable[[float], None] = time.sleep, stale_after: float | None = None):
@@ -62,7 +98,8 @@ class Runner:
         hb = self.store.get_kv(RUNNER_KEY)
         now = self.clock()
         if (hb and hb.get("state") == "running" and hb.get("pid") != os.getpid()
-                and now - float(hb.get("ts", 0)) < self.stale_after):
+                and now - float(hb.get("ts", 0)) < self.stale_after
+                and pid_alive(hb.get("pid"))):  # runner tué (kill, reboot) : pas besoin d'attendre
             raise AlreadyRunningError(
                 f"Un runner (pid {hb.get('pid')}) est actif (heartbeat il y a {now - hb['ts']:.0f}s). "
                 f"Utilisez `edgerunner stop` ou attendez {self.stale_after:.0f}s.")
@@ -106,14 +143,19 @@ class Runner:
                     stats = self.pipeline.run_cycle(self.should_stop)
                     failures = 0
                     ev = stats.get("evaluate", {})
-                    log.info("Cycle %d: collect=%s research=%s eval=%s reval=%s",
-                             self.cycles + 1, stats.get("collect"), stats.get("research"),
-                             {k: ev.get(k) for k in ("evaluated", "errors")}, stats.get("revalidate"))
+                    log.info("Cycle %d (%ss): collect=%s research=%s eval=%s reval=%s",
+                             self.cycles + 1, stats.get("duration_s"), stats.get("collect"),
+                             stats.get("research"), {k: ev.get(k) for k in ("evaluated", "errors")},
+                             stats.get("revalidate"))
                 except Exception as e:
                     failures += 1
                     log.exception("Cycle en échec")
                     self.store.log_event("error", "runner", f"Cycle en échec ({failures}): {type(e).__name__}: {e}")
                 self.cycles += 1
+                try:
+                    self.store.checkpoint()
+                except Exception as e:  # base occupée : le checkpoint automatique prendra le relais
+                    log.warning("Checkpoint WAL impossible : %s", e)
                 self.heartbeat("idle")
                 if max_cycles is not None and self.cycles >= max_cycles:
                     break
