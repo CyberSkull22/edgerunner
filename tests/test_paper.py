@@ -126,6 +126,42 @@ def test_probation_lifecycle(tmp_path):
         assert ev == "revived" and [r["deaths"] for r in st.edges_to_paper()] == [1]
 
 
+def test_probation_one_book_per_cell(tmp_path):
+    """Variantes en probation d'une même cellule : un seul portefeuille, le meilleur DSR IS ;
+    un edge validé de la cellule garde toujours le sien et prime sur la probation."""
+    def add(st, hid, verdict, dsr, family="tsmom"):
+        st.insert_hypotheses([{"id": hid, "asset_key": A, "family": family, "params": {"k": hid}}])
+        st.complete_hypothesis(hid, {"asset_key": A, "family": family, "verdict": verdict, "score": 1.0,
+                                     "dsr": dsr, "data_end": "2024-01-01", "frozen_end": "2024-01-01",
+                                     "metrics": {"checks": {}}}, now=0)
+
+    def open_book(st, hid, family="tsmom"):
+        return st.open_paper_book(hid, 0, A, family, "2024-01-01T00:00:00+00:00", 100.0, 1.0, 5.0,
+                                  252.0, 5e-4, 1.0)
+
+    with Store(tmp_path) as st:
+        add(st, "p1", "probation", 0.96)
+        add(st, "p2", "probation", 0.99)
+        add(st, "q1", "probation", 0.97, family="sma_cross")
+        assert {r["hyp_id"] for r in st.edges_to_paper()} == {"p2", "q1"}
+        open_book(st, "p2"), open_book(st, "q1", "sma_cross")
+        assert st.edges_to_paper() == []  # p1 : cellule déjà suivie
+
+        # anciens doublons ouverts avant la règle : on clôt la probation la moins bonne
+        open_book(st, "p1")
+        assert st.prune_paper_duplicates(5.0) == 1
+        closed = st.paper_books(status="closed")
+        assert [(b["hyp_id"], b["close_reason"]) for b in closed] == [("p1", "cell_duplicate")]
+        assert st.prune_paper_duplicates(6.0) == 0, "idempotent"
+
+        # un edge validé dans la cellule : il a son portefeuille et la probation cède la place
+        add(st, "v1", "validated", 0.90)
+        assert [r["hyp_id"] for r in st.edges_to_paper()] == ["v1"]
+        open_book(st, "v1")
+        assert st.prune_paper_duplicates(7.0) == 1
+        assert {b["hyp_id"] for b in st.paper_books(status="open")} == {"v1", "q1"}
+
+
 def _pipeline(make_config, symbols=("MOM_A", "MR_A", "RW_A"), **paper):
     cfg = make_config(symbols=list(symbols), hypotheses_per_cycle=400, revalidate_hours=1e9,
                       paper={"min_bars": 20, **paper})
@@ -146,10 +182,14 @@ def test_pipeline_validated_edges_go_to_paper_and_advance(make_config):
     out = p.run_cycle()
     alive = {r["hyp_id"] for r in p.store.registry("alive")}
     assert alive, "il faut au moins un edge validé"
-    alive |= {r["hyp_id"] for r in p.store.registry("probation")}  # la probation est aussi suivie en paper
-    assert out["paper"]["opened"] == len(alive)
+    probation = p.store.registry("probation")  # la probation est aussi suivie en paper, une par cellule
     books = p.store.paper_books(status="open")
-    assert {b["hyp_id"] for b in books} == alive
+    assert out["paper"]["opened"] == len(books)
+    assert alive <= {b["hyp_id"] for b in books}
+    alive_cells = {(r["asset_key"], r["family"]) for r in p.store.registry("alive")}
+    prob_cells = {(r["asset_key"], r["family"]) for r in probation} - alive_cells
+    assert len(books) == len(alive) + len(prob_cells)
+    alive = {b["hyp_id"] for b in books}
     assert all(b["start_bar"].startswith("2023-06-30") and b["n_bars"] == 0 for b in books)
     assert any(e["message"].startswith("Paper ouvert") for e in p.store.recent_events(200))
 

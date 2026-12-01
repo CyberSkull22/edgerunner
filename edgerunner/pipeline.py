@@ -610,10 +610,13 @@ class Pipeline:
         """Étape paper : ouvre un portefeuille pour chaque edge validé vivant, puis joue
         les nouvelles barres clôturées de tous les portefeuilles ouverts."""
         cfg = self.s.paper
-        stats = {"opened": 0, "advanced": 0, "bars": 0, "closed": 0}
+        stats = {"opened": 0, "advanced": 0, "bars": 0, "closed": 0, "pruned": 0}
         if not cfg.enabled:
             return stats
         now = self.clock()
+        stats["pruned"] = self.store.prune_paper_duplicates(now)
+        if stats["pruned"]:
+            self.store.log_event("info", "paper", f"Paper : {stats['pruned']} doublons de cellule (probation) clos")
         for reg in self.store.edges_to_paper():
             if should_stop():
                 return stats

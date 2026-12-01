@@ -641,11 +641,50 @@ class Store:
     # ---------------------------------------------------------- paper trading
     def edges_to_paper(self) -> list[dict]:
         """Edges vivants ou en probation sans portefeuille paper pour leur vie actuelle
-        (deaths = génération)."""
-        return self._decode(self._rows(
+        (deaths = génération).
+
+        Probation : un seul portefeuille par cellule (actif × famille), le meilleur DSR IS, et
+        aucun si la cellule a déjà un portefeuille ouvert. Les variantes d'une cellule sont
+        presque le même pari : les suivre toutes compterait N fois la même chance. Un edge
+        validé (alive) a toujours le sien."""
+        rows = self._decode(self._rows(
             "SELECT g.* FROM edge_registry g WHERE g.status IN ('alive','probation') AND NOT EXISTS ("
             "SELECT 1 FROM paper_books p WHERE p.hyp_id=g.hyp_id AND p.edge_gen=g.deaths) "
-            "ORDER BY g.validated_at"), "params")
+            "ORDER BY g.status='alive' DESC, g.first_dsr DESC NULLS LAST, g.validated_at, g.hyp_id"), "params")
+        # cellule occupée : un portefeuille courant (edge vivant, même génération), ou un
+        # portefeuille coupé pour drawdown (ouvrir une variante voisine = rejouer le même pari)
+        busy = {(r[0], r[1]) for r in self.conn.execute(
+            "SELECT p.asset_key, p.family FROM paper_books p JOIN edge_registry g ON g.hyp_id=p.hyp_id "
+            "WHERE (p.status='open' AND g.status IN ('alive','probation') AND p.edge_gen=g.deaths) "
+            "OR p.close_reason='max_dd'")}
+        out = []
+        for r in rows:
+            cell = (r["asset_key"], r["family"])
+            if r["status"] == "probation" and cell in busy:
+                continue
+            busy.add(cell)
+            out.append(r)
+        return sorted(out, key=lambda r: (r["validated_at"], r["hyp_id"]))
+
+    def prune_paper_duplicates(self, now: float) -> int:
+        """Clôt (raison 'cell_duplicate') les portefeuilles ouverts de probation en double dans
+        une cellule. On garde celui d'un edge validé s'il y en a un, sinon le meilleur DSR IS :
+        un choix fait sur les seules données IS, jamais sur la performance paper."""
+        rows = self.conn.execute(
+            "SELECT p.id, p.asset_key, p.family, g.status FROM paper_books p "
+            "JOIN edge_registry g ON g.hyp_id=p.hyp_id WHERE p.status='open' "
+            "ORDER BY g.status='alive' DESC, g.first_dsr DESC NULLS LAST, p.opened_at, p.id").fetchall()
+        seen: set[tuple[str, str]] = set()
+        drop = []
+        for book_id, asset_key, family, status in rows:
+            cell = (asset_key, family)
+            if cell in seen and status == "probation":
+                drop.append(book_id)
+            else:
+                seen.add(cell)
+        for book_id in drop:
+            self.close_paper_book(book_id, "cell_duplicate", now)
+        return len(drop)
 
     def open_paper_book(self, hyp_id: str, edge_gen: int, asset_key: str, family: str, start_bar: str,
                         close: float, position: float, cost_bps: float, ppy: float, entry_cost: float,

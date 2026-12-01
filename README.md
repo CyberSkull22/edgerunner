@@ -25,7 +25,7 @@ edgerunner status                   # état JSON + top edges
 edgerunner watchlist                # quasi-edges jugés sur les seules barres postérieures (--all)
 edgerunner compact                  # allège la base (métriques des rejets) + VACUUM
 edgerunner reset-research --yes     # archive la base de recherche, repart à zéro (barres gardées)
-pytest                              # batterie de tests (≈40 s, hors réseau)
+pytest                              # batterie de tests (≈6 min, hors réseau)
 pytest -m live                      # smoke tests sur les vraies API
 ```
 
@@ -144,7 +144,10 @@ Le verdict paper est informatif : il ne change pas le statut de l'edge au regist
 Une hypothèse qui passe **tous** les contrôles (IS, DSR, alpha, cohérence, drawdown, OOS) **sauf le FDR
 global** n'est pas un edge : sur des milliers de cellules, il en sort par hasard. Elle reçoit le verdict
 `probation`, entre au registre avec le statut `probation` (non compté dans « Edges vivants ») et
-reçoit un portefeuille paper comme un edge : seule la performance réelle future, que rien n'a pu
+reçoit un portefeuille paper comme un edge, mais **un seul par cellule** (actif × famille, le
+meilleur DSR IS ; aucun si un edge validé de la cellule a déjà le sien, ou si un portefeuille de
+la cellule a été coupé pour drawdown) : les doublons ouverts avant cette règle sont clos
+(`cell_duplicate`). Seule la performance réelle future, que rien n'a pu
 sur-ajuster, tranchera. Elle devient un edge (`promoted`) si elle passe un jour le FDR global ; elle
 est abandonnée (`dropped`, sans passer au cimetière) si un autre contrôle lâche à la revalidation.
 Onglet **Probation** du dashboard.

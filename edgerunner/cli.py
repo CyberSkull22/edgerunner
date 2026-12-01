@@ -286,6 +286,11 @@ def main(argv: list[str] | None = None) -> int:
     rr.set_defaults(fn=cmd_reset_research)
 
     args = p.parse_args(argv)
+    # Sortie redirigée vers un fichier sous Windows : encodage ANSI (cp1252), qui ne connaît pas
+    # « ≥ », « σ »… Un caractère hors table ne doit pas faire planter la commande.
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     return args.fn(args)
 
 
