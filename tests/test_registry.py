@@ -179,5 +179,7 @@ def test_has_more_work_ignores_delayed_retries(make_pipeline):
     p.store.fail_hypothesis("x", "boom", max_attempts=3, retry_delay=3600)
     p._last_proposed = 0
     assert not p.has_more_work(), "une hypothèse en attente de retry ne doit pas faire tourner à vide"
-    p._last_proposed = 5
+    p._last_proposed = p.s.exhausted_min_new
     assert p.has_more_work(), "espace de recherche non épuisé -> enchaîner"
+    p._last_proposed = p.s.exhausted_min_new - 1
+    assert not p.has_more_work(), "presque rien de neuf : espace épuisé, ne pas tourner à vide"

@@ -1,7 +1,10 @@
 # EdgeRunner
 
-Pipeline automatisé de recherche d'edges de trading, multi-actifs, conçu pour tourner 24/7
-et être coupé / repris à tout instant.
+Mini-labo de recherche quant automatisé : pipeline de recherche d'edges multi-actifs, conçu pour
+tourner 24/7 et être coupé / repris à tout instant. Il génère des hypothèses (signaux mono-actif et
+stratégies cross-section sur des paniers), les teste avec un contrôle strict du multiple testing,
+mesure sa propre puissance de détection, et ne déclare un edge **confirmé** que sur des barres
+arrivées après sa sélection.
 
 ```
 market data collector ─► data processing ─► research engine ─► backtest engine ─► edge evaluation
@@ -23,6 +26,8 @@ edgerunner run --dashboard          # lance le pipeline 24/7 + dashboard sur htt
 edgerunner stop                     # arrêt propre (depuis un autre terminal)
 edgerunner status                   # état JSON + top edges
 edgerunner watchlist                # quasi-edges jugés sur les seules barres postérieures (--all)
+edgerunner lab                      # rapport du labo : entonnoir, puissance, confirmés, portefeuille paper
+edgerunner lab --power              # recalcule l'analyse de puissance maintenant
 edgerunner compact                  # allège la base (métriques des rejets) + VACUUM
 edgerunner reset-research --yes     # archive la base de recherche, repart à zéro (barres gardées)
 pytest                              # batterie de tests (≈6 min, hors réseau)
@@ -37,12 +42,15 @@ dans OneDrive** : SQLite + synchro cloud = risque de corruption.
 | Classe | Exemples | Source |
 |---|---|---|
 | ETF indices US / facteurs / secteurs / internationaux | SPY, QQQ, MTUM, USMV, XLK, XOP, EWJ, EWW… | Yahoo |
-| Actions US | AAPL, NVDA, JPM, XOM… | Yahoo |
+| *Actions US* | *AAPL, NVDA, JPM, XOM…* | *Yahoo — `role: signal`* |
 | Obligations | TLT, IEF, HYG, TIP, MBB, BWX… | Yahoo |
 | Matières premières (ETF) | GLD, SLV, USO, UNG, CORN, DBA, DBC… | Yahoo |
 | Forex | EURUSD, USDJPY, USDMXN… | Yahoo |
 | Crypto (1d + 4h) | BTC, ETH, SOL… /USDT | Binance via ccxt |
 | *Futures (=F) et indices (^)* | *GC, CL, ZN… ; ^GSPC, ^N225…* | *Yahoo — `role: signal`* |
+
+Les **actions individuelles** ont été choisies aujourd'hui parmi les gagnantes de la décennie
+(biais du survivant) : elles ne servent que d'information. L'exposition actions passe par les ETF.
 
 Les **futures continus Yahoo** sont le front-month **non ajusté** (chaque roll crée un faux
 rendement) et un **indice** n'est pas un instrument : tous deux ne servent que d'information
@@ -63,6 +71,7 @@ features (`feature_*`). Toutes gratuites, sans clé API ni compte.
 | Macro / taux | T10Y2Y, T10Y3M, BAA10Y, DFII10, T10YIE, DTWEXBGS ; H.15 : DGS5/10/30, DFII5, T5YIE, T5YIFR | FRED (CSV public) | J+1 ouvré |
 | Positionnement COT | spéculateurs nets en % de l'OI, 31 marchés | CFTC (API Socrata) | samedi après la publication du vendredi |
 | Funding crypto | somme journalière, 12 perpétuels | Binance USDⓈ-M via ccxt | fin de la journée UTC |
+| Taux courts (carry FX) | DFF, ECBDFR, SONIA ; OECD 3 mois JPY/AUD/CHF/CAD/NZD/MXN/ZAR | FRED | J+1 ouvré (mensuelles : J+45 ouvrés) |
 
 Chaque valeur est horodatée **à sa date de publication**, pas à sa date d'observation, puis
 alignée sur la cible avec des valeurs strictement antérieures. `targets:` limite les cibles
@@ -87,6 +96,28 @@ au-dessus de la SMA200, shorts en dessous), `low_vol` / `high_vol` (régime de v
 réalisée), dimensionnement `voltarget` (exposition ∝ 1/vol, plafonnée à 1). Espace ×8 ; une
 hypothèse sans overlay garde son identifiant historique.
 
+### Cross-section : les paniers
+
+Un pari isolé sur un ETF a rarement un Sharpe assez élevé pour survivre au multiple testing.
+Les primes documentées (momentum relatif, carry, low-vol, trend diversifié) se jouent **entre**
+actifs. Chaque panier de la section `baskets` (secteurs, pays, styles US, obligations, matières
+premières, FX, crypto, multi-actifs) est traité comme un instrument dont les familles choisissent
+les poids :
+
+| Famille | Idée | A priori |
+|---|---|---|
+| `xs_momentum` | long les gagnants sur N barres (saut optionnel du dernier mois), short les perdants | fort |
+| `xs_trend` | chaque membre selon le signe de son rendement, poids égaux ou 1/vol | fort |
+| `xs_lowvol` | long les membres les moins volatils | fort |
+| `xs_carry` | long les portages (différentiels de taux) élevés, short les faibles — paniers FX | fort |
+| `xs_reversal` | long les perdants récents | moyen |
+
+Mêmes conventions que le mono-actif : poids calculés à la clôture de t, détenus en t+1, exécution
+à l'ouverture, coûts **par membre** (classe d'actifs du membre), portage des shorts, carry FX. Un
+membre n'est classé qu'à partir de sa première cotation. L'alpha est mesuré contre le panier
+équipondéré. Un « trade » est un rééquilibrage effectif. Les paniers sont des pseudo-actifs
+(`basket:<nom>:1d`) : registre, paper, watchlist et dashboard les traitent comme les autres.
+
 ## Exécution et coûts
 
 - `execution: next_open` (défaut) : signal calculé à la clôture de t, exécuté à l'**ouverture
@@ -96,7 +127,12 @@ hypothèse sans overlay garde son identifiant historique.
 - coût aller simple = `costs_bps[classe]` + `slippage_bps`, sur le turnover ;
 - **portage des shorts** `short_cost_annual_bps[classe]` (emprunt de titres, funding des
   perpétuels pour la crypto : 10 %/an par défaut) ;
-- non modélisé : carry FX (différentiel de taux), impact de marché.
+- **carry FX** : différentiel des taux courts (base − cotation), chaque taux pris à sa date de
+  publication, crédité par jour calendaire (week-end compris) à la position ;
+- un **trade** est une entrée en position ou un retournement, pas un ajustement de taille (sinon le
+  dimensionnement `voltarget` fabriquait un trade par barre, une détention apparente d'une barre et
+  un t-stat Newey-West surestimé) ;
+- non modélisé : impact de marché.
 Le paper trading et les courbes du dashboard utilisent exactement les mêmes conventions.
 
 ## Critères d'un edge « validé »
@@ -111,9 +147,12 @@ Sur la partie in-sample (70 %) :
   rendements IS, extrapolé à tout l'espace par une loi puissance, ce qui le surestime : côté
   prudent ; table `cell_neff`). Ex. : `tsmom` sur SPY = 144 variantes ≈ 35 essais
   indépendants. Variance des essais estimée de façon robuste (`evaluation.robust_trial_variance`).
-- **FDR global (Benjamini-Hochberg, q = 10 %)** entre toutes les cellules, sur p = 1 − DSR :
-  le DSR corrige la sélection *dans* une cellule, le BH le fait de chercher dans ~1 500
-  cellules. Sans lui, quelques « edges » par jour sortaient du pur bruit.
+- **FDR global pondéré (Benjamini-Hochberg pondéré, q = 10 %)** entre toutes les cellules, sur
+  p = 1 − DSR : le DSR corrige la sélection *dans* une cellule, le BH le fait de chercher dans
+  ~2 000 cellules. Chaque p est divisé par le poids a priori de sa famille (`priors` : fort ×2,
+  moyen ×1, faible ×0,5), normalisé à une moyenne de 1 sur toutes les cellules : le FDR reste
+  contrôlé à q (Genovese, Roeder & Wasserman 2006) et la puissance va au momentum, au trend, au
+  carry et au low-vol plutôt qu'aux saisonnalités exotiques.
 - **t-stat de l'alpha ≥ 2** vs buy & hold, erreurs **Newey-West** (une position tenue N barres
   produit des rendements autocorrélés, qui gonflent le t-stat OLS)
 - profitable sur ≥ 60 % des sous-périodes, max drawdown ≤ 45 %
@@ -185,6 +224,35 @@ La **watchlist** donne une seconde chance, honnête, aux quasi-edges (étape `wa
 `edgerunner watchlist`, onglet **Hors échantillon** du dashboard, API `/api/watchlist`. Comme le
 paper, la watchlist est informative : une confirmation est journalisée (événement `watch`) mais ne
 modifie pas le registre.
+
+## Le labo : puissance, confirmation, portefeuille
+
+**Analyse de puissance** (une fois par jour, `edgerunner lab`) : des edges de Sharpe connu sont
+plantés dans des séries de la taille des vraies (barres IS, N effectif médian, nombre de cellules,
+poids a priori) et passent toute la chaîne de contrôles. Résultat : le Sharpe annuel net qu'un edge
+doit avoir pour être détecté une fois sur deux, par catégorie d'a priori. Sans ça, « 0 edge » ne
+distingue pas « rien à trouver » de « barre trop haute ».
+
+**Confirmation hors échantillon** : les 30 % finaux (OOS) servent de filtre à des millions
+d'hypothèses, ce n'est donc plus un hors-échantillon. Les edges validés et en probation entrent en
+priorité dans la watchlist : seul un t-stat forward au-dessus du seuil Bonferroni, sur des barres
+postérieures au gel, les fait passer **confirmés**. C'est le verdict final du labo.
+
+**Portefeuille paper du labo** : moyenne équipondérée, jour par jour, de tous les portefeuilles
+paper actifs. Rien n'y est recalculé.
+
+**Fonctionnement autonome** :
+- *migration de méthodologie* : quand les règles d'évaluation changent (`METHODOLOGY` dans
+  `pipeline.py`), toutes les hypothèses sont remises en file au démarrage et réévaluées par le
+  circuit normal, sans perdre registre, watchlist ni paper ; les actifs devenus non tradables sont
+  purgés ; un VACUUM rend la place au disque une fois la file vidée (le verrou d'instance tient
+  pendant l'opération) ;
+- *espace épuisé* : quand un cycle trouve moins de `exhausted_min_new` hypothèses nouvelles, plus
+  de tirages pendant `exhausted_recheck_hours` et le runner ne se réveille que toutes les
+  `exhausted_sleep_seconds` (collecte, revalidation, watchlist, paper) ; tout nouvel actif ou
+  famille rouvre la recherche.
+
+Dashboard : carte **Labo** (entonnoir, puissance, courbe du portefeuille paper), API `/api/lab`.
 
 ## Robustesse 24/7
 
@@ -290,6 +358,8 @@ powershell -ExecutionPolicy Bypass -File scripts\run_forever.ps1 -Dashboard
 | `test_dashboard.py` | toutes les routes de l'API |
 | `test_methodology.py` | exécution open t+1 (le gap reste à l'ancienne position), portage des shorts, paper = backtest, Newey-West, BH, overlays sans look-ahead, filtre de pics causal, `propose()` sur espace presque épuisé, actifs `signal` jamais ciblés, essais a priori, FDR global, **parallèle = séquentiel**, `compact` / `reset-research` |
 | `test_methodology.py` (watchlist) | sur 300 candidats nuls, ≤ 1 fausse confirmation malgré les regards successifs ; un vrai edge est confirmé ; seules les barres postérieures au gel comptent, la date de gel ne bouge jamais |
+| `test_xsection.py` | Pour **chaque famille de panier × chaque jeu de paramètres** : poids bornés, exposition brute ≤ 1, **aucun look-ahead** ; membre classé seulement après sa création ; momentum relatif planté capté ; coûts ∝ turnover ; carry au prorata des jours calendaires ; `voltarget` ne gonfle pas les trades |
+| `test_lab.py` | paniers dans le pipeline (**parallèle = séquentiel**), carry FX, poids du FDR (moyenne 1), migration sans perte du suivi forward, mode espace épuisé, puissance monotone, portefeuille du labo, watchlist prioritaire pour les validés |
 | `test_regression.py` | **golden master** : toute modif qui change les chiffres échoue. Si voulu : `pytest tests/test_regression.py --update-golden` |
 
 La CI GitHub Actions lance la suite sur Ubuntu + Windows à chaque push.

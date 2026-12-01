@@ -145,6 +145,13 @@ select,button{background:var(--chip);color:var(--ink);border:1px solid var(--lin
   </section>
 
   <section class="grid">
+    <div class="card"><h2>Labo <span class="sp"></span><span class="tag" id="lab-meth"></span></h2>
+      <div id="lab-body" class="mlist" style="display:grid;grid-template-columns:1fr auto;gap:4px 12px"></div>
+      <div class="scroll" style="max-height:220px;margin-top:8px"><table id="lab-power"><thead></thead><tbody></tbody></table></div></div>
+    <div class="card"><h2>Portefeuille paper du labo</h2><div style="height:220px"><canvas id="lab-chart"></canvas></div></div>
+  </section>
+
+  <section class="grid">
     <div class="card"><h2>Journal <span class="live">● live</span></h2><div class="scroll" style="max-height:300px"><table class="ev" id="events"><tbody></tbody></table></div></div>
     <div class="card"><h2>Santé des données <span class="sp"></span><span class="tag" id="failing"></span></h2>
       <div class="scroll" style="max-height:300px"><table id="assets"><thead><tr><th>Série</th><th class="n">Barres</th><th>Dernière</th><th>État</th></tr></thead><tbody></tbody></table></div></div>
@@ -414,6 +421,33 @@ function drawChart(c){
     plugins: [shade]});
 }
 
+/* ---------- labo ---------- */
+let labChart = null;
+async function loadLab(){
+  const d = await j("/api/lab"), pw = d.power, pf = d.portfolio || {}, f = d.funnel || {};
+  $("#lab-meth").textContent = (d.methodology || "—") + (d.space ? " · espace épuisé" : "");
+  const kv = [["Hypothèses évaluées", int((f.hypotheses || {}).done || 0)],
+    ["En file", int(((f.hypotheses || {}).pending || 0) + ((f.hypotheses || {}).running || 0))],
+    ["Edges vivants / probation", int((f.registry || {}).alive || 0) + " / " + int((f.registry || {}).probation || 0)],
+    ["Confirmés hors échantillon", (d.confirmed || []).length],
+    ["Sharpe détectable (50 %)", pw ? Object.entries(pw.min_detectable_sharpe).map(([c, v]) => `${c} ${v == null ? ">3" : v.toFixed(2)}`).join(" · ") : "à calculer"],
+    ["Portefeuille paper", pf.n_days ? `${pf.n_books} livres · ${pf.n_days} j · ${(pf.total_return * 100).toFixed(2)} % · SR ${pf.sharpe == null ? "—" : pf.sharpe.toFixed(2)}` : "—"]];
+  $("#lab-body").innerHTML = kv.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
+  if (pw) {
+    const cats = Object.keys(pw.weights);
+    $("#lab-power thead").innerHTML = `<tr><th>Sharpe planté</th><th class="n">Local</th>${cats.map(c => `<th class="n">${c}</th>`).join("")}</tr>`;
+    $("#lab-power tbody").innerHTML = pw.rows.map(r => `<tr><td>${r.sharpe.toFixed(2)}</td><td class="n">${Math.round(r.p_local * 100)} %</td>${cats.map(c => `<td class="n">${Math.round(r.p_detect[c] * 100)} %</td>`).join("")}</tr>`).join("");
+  }
+  const c = pf.curve;
+  if (c && c.t.length) {
+    if (labChart) labChart.destroy();
+    labChart = new Chart($("#lab-chart"), {type: "line", data: {labels: c.t.map(t => t.slice(0, 10)),
+      datasets: [{label: "Équipondéré", data: c.equity, borderColor: css("--accent"), borderWidth: 1.6, pointRadius: 0}]},
+      options: {responsive: true, maintainAspectRatio: false, animation: false, plugins: {legend: {display: false}},
+        scales: {y: {grid: {color: css("--line")}, ticks: {color: css("--muted")}}, x: {grid: {display: false}, ticks: {color: css("--muted"), maxTicksLimit: 6}}}}});
+  }
+}
+
 /* ---------- événements UI ---------- */
 $("#tabs").addEventListener("click", e => { const b = e.target.closest(".tab"); if (!b) return;
   document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t === b)); tab = b.dataset.t; sortK = null; sortDir = -1; loadTable(); });
@@ -426,7 +460,7 @@ $("#range").addEventListener("change", loadActivity);
 
 /* ---------- boucles de rafraîchissement ---------- */
 const safe = fn => fn().catch(e => { $("#updated").textContent = "hors ligne: " + e.message; });
-function refreshTables(){ return Promise.all([safe(loadTable), safe(loadSide), safe(loadActivity)]); }
+function refreshTables(){ return Promise.all([safe(loadTable), safe(loadSide), safe(loadActivity), safe(loadLab)]); }
 setInterval(() => { if (!document.hidden) { safe(loadSummary); safe(loadEvents); } }, 3000);
 setInterval(() => { if (!document.hidden) refreshTables(); }, 12000);
 setInterval(renderRunner, 1000);   // le heartbeat « tique » entre deux requêtes

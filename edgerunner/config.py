@@ -125,6 +125,26 @@ class Settings:
     thresholds: Thresholds = field(default_factory=Thresholds)
     paper: PaperSettings = field(default_factory=PaperSettings)
     watchlist: WatchlistSettings = field(default_factory=WatchlistSettings)
+    # Paniers cross-section RÉSOLUS : {clé panier: {"name", "members": [clés], "classes": {clé: classe}}}
+    # (construits par load_config depuis la section `baskets` ; vides = pas de cross-section)
+    baskets: dict[str, dict] = field(default_factory=dict)
+    # Carry FX : taux courts par devise (clés d'actifs « signal »), crédité dans les backtests FX
+    fx_carry: dict[str, Any] = field(default_factory=lambda: {"enabled": False, "rates": {}})
+    # Poids a priori du FDR global par catégorie de famille (normalisés : moyenne 1 sur les cellules)
+    priors: dict[str, float] = field(default_factory=lambda: {"strong": 2.0, "medium": 1.0, "weak": 0.5})
+    # Espace de recherche épuisé : moins de `exhausted_min_new` hypothèses nouvelles par cycle ->
+    # plus de tirages pendant `exhausted_recheck_hours`, et le runner dort `exhausted_sleep_seconds`
+    exhausted_min_new: int = 20
+    exhausted_recheck_hours: float = 6
+    exhausted_sleep_seconds: float = 1800
+    power_refresh_hours: float = 24          # analyse de puissance du labo
+
+    def fx_rate_key(self, ccy: str) -> str | None:
+        v = (self.fx_carry.get("rates") or {}).get(ccy)
+        return f"{v}:1d" if v else None
+
+    def prior_weight(self, category: str) -> float:
+        return float(self.priors.get(category, 1.0))
 
     def cost_for(self, asset_class: str) -> float:
         """Coût aller simple en bps de notionnel : commission/spread de la classe + slippage."""
@@ -206,7 +226,28 @@ def _build_settings(raw: dict) -> Settings:
         raise ConfigError("workers et dataset_cache_size doivent être >= 0")
     if not 0 < s.thresholds.fdr_q < 1:
         raise ConfigError("thresholds.fdr_q doit être dans ]0, 1[")
+    if any(float(v) <= 0 for v in s.priors.values()):
+        raise ConfigError("priors : poids strictement positifs")
     return s
+
+
+def _resolve_baskets(raw: list, assets: list[AssetSpec]) -> dict[str, dict]:
+    """Section `baskets` -> {clé: {name, members, classes}}. Membres = actifs TRADABLES à prix
+    du timeframe demandé, choisis par groupe (`groups`) et/ou symbole (`symbols`)."""
+    out: dict[str, dict] = {}
+    for b in raw or []:
+        if "name" not in b:
+            raise ConfigError(f"Panier sans 'name': {b}")
+        tf = b.get("timeframe", "1d")
+        groups, symbols = set(b.get("groups") or []), {str(x) for x in (b.get("symbols") or [])}
+        members = [a for a in assets if a.tradable and a.kind == "price" and a.timeframe == tf
+                   and (a.group in groups or a.symbol in symbols)]
+        if len(members) < 3:
+            continue
+        key = f"basket:{b['name']}:{tf}"
+        out[key] = {"name": b["name"], "members": [a.key for a in members],
+                    "classes": {a.key: a.asset_class for a in members}}
+    return out
 
 
 def _as_targets(v: Any) -> tuple[str, ...]:
@@ -282,4 +323,5 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     sources = {k: v for k, v in (raw.get("sources") or {}).items() if (v or {}).get("enabled", True)}
     source_types = {k: (v or {}).get("type", k) for k, v in (raw.get("sources") or {}).items()}
     assets = [a for a in _build_universe(raw.get("universe", []), source_types) if a.source in sources]
+    settings.baskets = _resolve_baskets(raw.get("baskets") or [], assets)
     return Config(settings=settings, sources=sources, assets=assets)

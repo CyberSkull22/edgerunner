@@ -39,8 +39,16 @@ class WorkerContext:
         if hit is not None and hit[0] == version:
             self._cache.move_to_end(key)
             return hit[1]
-        path = self.bars_dir / f"{safe_filename(key)}.parquet"
         ds = None
+        if meta.get("kind") == "basket":  # panier : construit à partir des membres (versionnés eux aussi)
+            from .xsection import build_basket
+            spec = self.s.baskets.get(key) or {}
+            members = {k: self.dataset(k, m) for k, m in (meta.get("members") or {}).items()}
+            ds = build_basket(key, members, spec.get("classes"))
+            self._cache[key] = (version, ds)
+            self._cache.move_to_end(key)
+            return ds
+        path = self.bars_dir / f"{safe_filename(key)}.parquet"
         if path.exists():
             raw = pd.read_parquet(path)
             if len(raw):

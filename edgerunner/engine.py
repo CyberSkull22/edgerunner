@@ -13,22 +13,27 @@ from .backtest import BacktestResult, run_backtest
 from .config import Settings
 from .evaluation import effective_trials, evaluate
 from .processing import Dataset
-from .signals import generate_signal, uses_close_execution
+from .signals import FAMILIES, basket_weights, generate_signal, uses_close_execution
+from .xsection import backtest_weights
 
-# Champs de `metrics` conservés pour un résultat non retenu (le reste est recalculable et
-# pèserait ~1,5 Ko par ligne sur des centaines de milliers de rejets).
-_COMPACT_KEYS = ("checks", "dsr", "psr", "alpha_t", "consistency", "n_trials", "n_trials_raw", "var_trials",
-                 "split_ts", "reason", "bh_cutoff")
+# Champs de `metrics` conservés pour un résultat non retenu : seulement ce que relisent la
+# re-notation (psr, var_trials, checks), la watchlist (checks) et le dashboard (alpha_t,
+# consistency). Le reste est recalculable ; Sharpe IS/OOS, DSR, trades, drawdown ont leur colonne.
+_COMPACT_KEYS = ("checks", "psr", "alpha_t", "consistency", "n_trials", "var_trials", "reason", "split_ts")
 _KEEP_FULL = {"validated", "probation", "rejected_oos", "decayed"}
 
 
 def backtest_hypothesis(hyp: dict, ds: Dataset, leader_df, s: Settings, asset_class: str) -> BacktestResult:
+    if FAMILIES[hyp["family"]].basket:  # panier cross-section : coûts et carry par membre
+        w = basket_weights(hyp["family"], ds, hyp["params"])
+        return backtest_weights(ds, w, s.cost_for, s.short_cost_for, execution_open=s.execution == "next_open")
     sig = generate_signal(hyp["family"], ds.df, hyp["params"], leader=leader_df)
     open_ = None
     if s.execution == "next_open" and not uses_close_execution(hyp["family"], hyp["params"]):
         open_ = ds.df["open"]
+    carry = ds.df["carry"] if "carry" in ds.df.columns else None
     return run_backtest(ds.close, sig, s.cost_for(asset_class), open_=open_,
-                        short_cost_annual_bps=s.short_cost_for(asset_class), ppy=ds.ppy)
+                        short_cost_annual_bps=s.short_cost_for(asset_class), ppy=ds.ppy, carry=carry)
 
 
 def insufficient_result(hyp: dict, ds: Dataset | None, s: Settings, now: float) -> dict:
@@ -72,11 +77,7 @@ def compact_metrics(res: dict) -> dict:
     m = res.get("metrics")
     if res.get("verdict") in _KEEP_FULL or not isinstance(m, dict):
         return res
-    small = {k: m[k] for k in _COMPACT_KEYS if k in m}
-    if isinstance(m.get("is"), dict):
-        small["is"] = {k: m["is"].get(k) for k in ("sharpe", "n_trades", "max_dd")}
-    if isinstance(m.get("oos"), dict):
-        small["oos"] = {"sharpe": m["oos"].get("sharpe")}
+    small = {k: (round(m[k], 6) if isinstance(m[k], float) else m[k]) for k in _COMPACT_KEYS if k in m}
     return {**res, "metrics": small}
 
 

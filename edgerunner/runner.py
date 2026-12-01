@@ -97,9 +97,10 @@ class Runner:
     def acquire(self) -> None:
         hb = self.store.get_kv(RUNNER_KEY)
         now = self.clock()
-        if (hb and hb.get("state") == "running" and hb.get("pid") != os.getpid()
-                and now - float(hb.get("ts", 0)) < self.stale_after
-                and pid_alive(hb.get("pid"))):  # runner tué (kill, reboot) : pas besoin d'attendre
+        busy = hb and hb.get("pid") != os.getpid() and pid_alive(hb.get("pid")) and (
+            (hb.get("state") == "running" and now - float(hb.get("ts", 0)) < self.stale_after)
+            or hb.get("state") == "maintenance")  # VACUUM en cours : peut durer, le process est vivant
+        if busy:  # runner tué (kill, reboot) : pas besoin d'attendre
             raise AlreadyRunningError(
                 f"Un runner (pid {hb.get('pid')}) est actif (heartbeat il y a {now - hb['ts']:.0f}s). "
                 f"Utilisez `edgerunner stop` ou attendez {self.stale_after:.0f}s.")
@@ -110,6 +111,22 @@ class Runner:
             self.store.log_event("info", "runner", f"Reprise : {reclaimed} hypothèses interrompues remises en file")
         self.heartbeat("start")
         self.store.log_event("info", "runner", f"Runner démarré (pid {os.getpid()})")
+
+    def _maintenance(self) -> None:
+        """Après une migration de méthodologie, une fois la file vidée : VACUUM (rend au disque
+        la place des métriques allégées). Heartbeat 'maintenance' : aucun autre runner ne
+        prend la main pendant l'opération, même si elle dure plus que `stale_after`."""
+        if not self.store.get_kv("vacuum_due") or self.store.claimable_count(self.clock()) > 0:
+            return
+        self.heartbeat("vacuum", state="maintenance")
+        self.store.log_event("info", "runner", "Maintenance : VACUUM de la base après migration")
+        try:
+            self.store.set_kv("vacuum_due", None)
+            self.store.vacuum()
+        except Exception as e:
+            log.warning("VACUUM impossible : %s", e)
+            self.store.log_event("warning", "runner", f"VACUUM impossible : {e}")
+        self.heartbeat("idle")
 
     def _install_signals(self) -> dict:
         old: dict = {}
@@ -164,7 +181,8 @@ class Runner:
                 elif self.pipeline.has_more_work():
                     delay = 0.2
                 else:
-                    delay = self.s.idle_sleep_seconds
+                    delay = self.pipeline.idle_delay()
+                    self._maintenance()
                 self._interruptible_sleep(delay)
         finally:
             for sig, handler in old.items():

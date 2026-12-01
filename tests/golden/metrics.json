@@ -1,10 +1,10 @@
 {
   "atr_breakout": {
-    "alpha_t": -0.42437688,
+    "alpha_t": -0.4454123,
     "consistency": 0.5,
     "dsr": 0.01113118,
     "is.max_dd": 0.19313949,
-    "is.n_trades": 42.0,
+    "is.n_trades": 21.0,
     "is.sharpe": -0.10927951,
     "oos.sharpe": 0.42110703,
     "params": {
@@ -14,14 +14,14 @@
       "window": 50
     },
     "score": 0.0,
-    "verdict": "rejected"
+    "verdict": "insufficient"
   },
   "day_of_week": {
     "alpha_t": -2.36985665,
     "consistency": 0.0,
     "dsr": 2.762e-05,
     "is.max_dd": 0.37445744,
-    "is.n_trades": 700.0,
+    "is.n_trades": 350.0,
     "is.sharpe": -0.76119817,
     "oos.sharpe": -0.28496435,
     "params": {
@@ -32,11 +32,11 @@
     "verdict": "rejected"
   },
   "donchian_breakout": {
-    "alpha_t": -0.99207651,
+    "alpha_t": -1.01284591,
     "consistency": 0.25,
     "dsr": 0.00094096,
     "is.max_dd": 0.43550984,
-    "is.n_trades": 136.0,
+    "is.n_trades": 71.0,
     "is.sharpe": -0.42208095,
     "oos.sharpe": 0.21469572,
     "params": {
@@ -47,11 +47,11 @@
     "verdict": "rejected"
   },
   "feature_regime": {
-    "alpha_t": -0.04712874,
+    "alpha_t": -0.04995077,
     "consistency": 0.5,
     "dsr": 0.02697929,
     "is.max_dd": 0.27339736,
-    "is.n_trades": 134.0,
+    "is.n_trades": 67.0,
     "is.sharpe": 0.02634745,
     "oos.sharpe": -0.0260251,
     "params": {
@@ -78,11 +78,11 @@
     "verdict": "rejected"
   },
   "feature_zscore": {
-    "alpha_t": -0.66762911,
+    "alpha_t": -0.65000496,
     "consistency": 0.25,
     "dsr": 0.00369744,
     "is.max_dd": 0.3384538,
-    "is.n_trades": 89.0,
+    "is.n_trades": 45.0,
     "is.sharpe": -0.25921619,
     "oos.sharpe": -0.47225086,
     "params": {
@@ -111,11 +111,11 @@
     "verdict": "insufficient"
   },
   "high_proximity": {
-    "alpha_t": -2.00861675,
+    "alpha_t": -2.1681485,
     "consistency": 0.0,
     "dsr": 0.00012207,
     "is.max_dd": 0.31970859,
-    "is.n_trades": 66.0,
+    "is.n_trades": 33.0,
     "is.sharpe": -0.63486982,
     "oos.sharpe": 0.42529876,
     "params": {
@@ -143,11 +143,11 @@
     "verdict": "rejected"
   },
   "month_of_year": {
-    "alpha_t": -0.59855014,
+    "alpha_t": -0.59460641,
     "consistency": 0.75,
     "dsr": 0.00376459,
     "is.max_dd": 0.14449903,
-    "is.n_trades": 14.0,
+    "is.n_trades": 7.0,
     "is.sharpe": -0.24235522,
     "oos.sharpe": -0.54002951,
     "params": {
@@ -163,7 +163,7 @@
     "consistency": 0.25,
     "dsr": 0.00013309,
     "is.max_dd": 0.50112411,
-    "is.n_trades": 337.0,
+    "is.n_trades": 171.0,
     "is.sharpe": -0.6296124,
     "oos.sharpe": -0.81629852,
     "params": {
@@ -179,7 +179,7 @@
     "consistency": 0.0,
     "dsr": 6e-08,
     "is.max_dd": 0.67157828,
-    "is.n_trades": 832.0,
+    "is.n_trades": 416.0,
     "is.sharpe": -1.23349624,
     "oos.sharpe": -1.68809833,
     "params": {
@@ -210,7 +210,7 @@
     "consistency": 0.25,
     "dsr": 0.00119629,
     "is.max_dd": 0.39173365,
-    "is.n_trades": 219.0,
+    "is.n_trades": 152.0,
     "is.sharpe": -0.39584622,
     "oos.sharpe": 1.18031639,
     "params": {
@@ -240,7 +240,7 @@
     "consistency": 0.5,
     "dsr": 0.09342372,
     "is.max_dd": 0.22403238,
-    "is.n_trades": 162.0,
+    "is.n_trades": 81.0,
     "is.sharpe": 0.25794914,
     "oos.sharpe": 0.59795674,
     "params": {
@@ -251,11 +251,11 @@
     "verdict": "rejected"
   },
   "vol_regime": {
-    "alpha_t": -0.488539,
+    "alpha_t": -0.50111856,
     "consistency": 0.5,
     "dsr": 0.01054635,
     "is.max_dd": 0.23058467,
-    "is.n_trades": 135.0,
+    "is.n_trades": 68.0,
     "is.sharpe": -0.11760973,
     "oos.sharpe": -0.09390518,
     "params": {
@@ -265,12 +265,98 @@
     "score": 0.0,
     "verdict": "rejected"
   },
+  "xs_carry": {
+    "alpha_t": 0.67915869,
+    "consistency": 0.5,
+    "dsr": 0.04691096,
+    "is.max_dd": 0.26662698,
+    "is.n_trades": 1.0,
+    "is.sharpe": 0.12174393,
+    "oos.sharpe": 1.65348424,
+    "params": {
+      "mode": "long_only",
+      "rebalance": 21,
+      "smooth": 1,
+      "top": 0.5
+    },
+    "score": 0.0,
+    "verdict": "insufficient"
+  },
+  "xs_lowvol": {
+    "alpha_t": 0.33296209,
+    "consistency": 0.5,
+    "dsr": 0.03463042,
+    "is.max_dd": 0.40905499,
+    "is.n_trades": 86.0,
+    "is.sharpe": 0.06819273,
+    "oos.sharpe": -0.71280274,
+    "params": {
+      "mode": "long_only",
+      "rebalance": 5,
+      "top": 0.34,
+      "window": 252
+    },
+    "score": 0.00011808,
+    "verdict": "rejected"
+  },
+  "xs_momentum": {
+    "alpha_t": 0.04914756,
+    "consistency": 0.5,
+    "dsr": 0.02530515,
+    "is.max_dd": 0.17109398,
+    "is.n_trades": 130.0,
+    "is.sharpe": 0.01585307,
+    "oos.sharpe": 0.70074937,
+    "params": {
+      "lookback": 252,
+      "mode": "long_short",
+      "rebalance": 5,
+      "skip": 21,
+      "top": 0.34
+    },
+    "score": 2.006e-05,
+    "verdict": "rejected"
+  },
+  "xs_reversal": {
+    "alpha_t": -0.62202906,
+    "consistency": 0.25,
+    "dsr": 0.0043393,
+    "is.max_dd": 0.38754183,
+    "is.n_trades": 545.0,
+    "is.sharpe": -0.23843865,
+    "oos.sharpe": 0.88503637,
+    "params": {
+      "lookback": 21,
+      "mode": "long_only",
+      "rebalance": 1,
+      "top": 0.34
+    },
+    "score": 0.0,
+    "verdict": "rejected"
+  },
+  "xs_trend": {
+    "alpha_t": -0.55505394,
+    "consistency": 0.0,
+    "dsr": 0.0046802,
+    "is.max_dd": 0.1122448,
+    "is.n_trades": 299.0,
+    "is.sharpe": -0.22795204,
+    "oos.sharpe": 0.25699523,
+    "params": {
+      "lookback": 252,
+      "mode": "long_only",
+      "rebalance": 5,
+      "weighting": "inv_vol"
+    },
+    "score": 0.0,
+    "verdict": "rejected"
+  },
   "zscore_reversion": {
-    "alpha_t": 0.50679345,
+    "alpha_t": 0.51813103,
     "consistency": 0.75,
     "dsr": 0.07362289,
     "is.max_dd": 0.33356498,
-    "is.n_trades": 174.0,
+    "is.n_trades": 89.0,
     "is.sharpe": 0.2077903,
     "oos.sharpe": -0.84651077,
     "params": {

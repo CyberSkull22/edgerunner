@@ -27,6 +27,36 @@ settings:
   min_bars: 500
   revalidate_hours: 24            # ré-évaluation des edges validés (détection de décroissance)
 
+  # Espace de recherche épuisé : quand un cycle trouve moins de `exhausted_min_new` hypothèses
+  # nouvelles, on arrête de tirer pendant `exhausted_recheck_hours` et le runner ne se réveille
+  # plus que toutes les `exhausted_sleep_seconds` (collecte, revalidation, watchlist, paper).
+  exhausted_min_new: 20
+  exhausted_recheck_hours: 6
+  exhausted_sleep_seconds: 1800
+  power_refresh_hours: 24         # analyse de puissance du labo (quel Sharpe est détectable)
+
+  # FDR global PONDÉRÉ (Genovese, Roeder & Wasserman 2006) : chaque cellule actif × famille reçoit
+  # un poids selon l'a priori économique de sa famille (Family.prior), normalisé à une moyenne de 1
+  # sur toutes les cellules. Le FDR reste contrôlé à q ; la puissance va aux hypothèses qui ont une
+  # raison d'exister (momentum, trend, carry, low-vol) plutôt qu'aux saisonnalités exotiques.
+  priors: {strong: 2.0, medium: 1.0, weak: 0.5}
+
+  # Carry FX : différentiel de taux courts (devise de base - devise de cotation) crédité chaque
+  # jour calendaire à la position FX. Taux = séries « signal » de l'univers (groupes fx_short_rates*).
+  fx_carry:
+    enabled: true
+    rates:
+      USD: "fred:DFF"
+      EUR: "fred:ECBDFR"
+      GBP: "fred:IUDSOIA"
+      JPY: "fred_monthly:IR3TIB01JPM156N"
+      AUD: "fred_monthly:IR3TIB01AUM156N"
+      CHF: "fred_monthly:IR3TIB01CHM156N"
+      CAD: "fred_monthly:IR3TIB01CAM156N"
+      NZD: "fred_monthly:IR3TIB01NZM156N"
+      MXN: "fred_monthly:IR3TIB01MXM156N"
+      ZAR: "fred_monthly:IR3TIB01ZAM156N"
+
   # Robustesse runtime
   idle_sleep_seconds: 120
   lease_seconds: 900
@@ -118,6 +148,11 @@ sources:
     enabled: true
     min_interval: 1.0
     publication_lag_bdays: 1      # valeur du jour d utilisable au plus tôt à d+1 ouvré
+  fred_monthly:                   # séries MENSUELLES (OECD) : moyenne du mois, publiée bien après
+    type: fred
+    enabled: true
+    min_interval: 1.0
+    publication_lag_bdays: 45     # obs. datée du 1er du mois -> utilisable ~2 mois plus tard (prudent)
   cftc_cot:                       # publicreporting.cftc.gov (Socrata), rapport Legacy
     enabled: true
     min_interval: 1.0
@@ -154,9 +189,12 @@ universe:
     asset_class: intl_etf
     timeframes: ["1d"]
     symbols: [EFA, EEM, EWJ, EWG, EWU, FXI, EWZ, INDA, EWY, EWT, EWA, EWC, EWW, EWS, EWH, EZA, EWP, EWQ]
+  # Actions individuelles : choisies AUJOURD'HUI parmi les gagnantes de la décennie (biais du
+  # survivant) -> information seulement, jamais tradées. L'exposition actions passe par les ETF.
   - group: us_equity
     source: yahoo
     asset_class: equity
+    role: signal
     timeframes: ["1d"]
     symbols: [AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, JPM, BAC, XOM, CVX, JNJ, PFE, UNH, WMT, KO, PG, HD, CAT, BA, NFLX, AMD, INTC, DIS]
   - group: bonds
@@ -265,6 +303,21 @@ universe:
     timeframes: ["1d"]
     # niveaux 5/10/30 ans, taux réel 5 ans, inflation anticipée 5 ans et 5y5y forward
     symbols: [DGS5, DGS10, DGS30, DFII5, T5YIE, T5YIFR]
+  - group: fx_short_rates           # taux courts par devise : carry FX (fx_carry) et features FX
+    source: fred
+    asset_class: short_rate
+    role: signal
+    timeframes: ["1d"]
+    targets: [fx]
+    symbols: [DFF, ECBDFR, IUDSOIA]
+  - group: fx_short_rates_monthly
+    source: fred_monthly
+    asset_class: short_rate
+    role: signal
+    timeframes: ["1d"]
+    targets: [fx]
+    symbols: [IR3TIB01JPM156N, IR3TIB01AUM156N, IR3TIB01CHM156N, IR3TIB01CAM156N, IR3TIB01NZM156N,
+              IR3TIB01MXM156N, IR3TIB01ZAM156N]
   - group: crypto_funding
     source: funding
     asset_class: funding
@@ -310,3 +363,19 @@ universe:
       - {symbol: "122741", targets: ["USDZAR=X"]}                   # rand
       - {symbol: "1170E1", targets: [equity_etf, sector_etf]}       # futures VIX
       - {symbol: "133741", targets: [BTC/USDT]}                     # bitcoin CME
+
+# ------------------------------------------------------------------------------
+# Paniers cross-section : chaque panier est traité comme un instrument dont les familles xs_*
+# choisissent les poids (momentum relatif, trend diversifié, low-vol, carry, retournement).
+# Membres = actifs tradables du timeframe, par groupe et/ou symbole.
+# ------------------------------------------------------------------------------
+baskets:
+  - {name: sectors, groups: [sector_etf]}
+  - {name: countries, groups: [intl_etf]}
+  - {name: us_styles, groups: [us_index_etf, factor_etf]}
+  - {name: bonds, groups: [bonds]}
+  - {name: commodities, groups: [commodity_etf]}
+  - {name: fx, groups: [fx]}
+  - {name: crypto, groups: [crypto]}
+  - name: multi_asset               # allocation tactique : une jambe par grande classe
+    symbols: [SPY, IWM, EFA, EEM, TLT, IEF, LQD, HYG, TIP, GLD, DBC, USO]

@@ -98,6 +98,10 @@ def cmd_status(args) -> int:
             "hypotheses": st.hypothesis_counts(),
             "verdicts": st.verdict_counts(),
             "assets": len(st.list_assets()),
+            "methodology": st.get_kv("methodology"),
+            "space_exhausted": bool(st.get_kv("space_exhausted")),
+            "confirmed_oos": st.watch_count("confirmed"),
+            "min_detectable_sharpe": (st.get_kv("lab_power") or {}).get("min_detectable_sharpe"),
             "top_edges": [
                 {k: r.get(k) for k in ("asset_key", "family", "params", "score", "is_sharpe", "oos_sharpe", "dsr")}
                 for r in st.top_results("validated", limit=10)
@@ -170,6 +174,53 @@ def cmd_watchlist(args) -> int:
         sr = f"{r['fwd_sharpe']:5.2f}" if r.get("fwd_sharpe") is not None else "    —"
         print(f"[{r['status']:9s}] {r['asset_key']:28s} {r['family']:20s} {json.dumps(r['params']):45s} "
               f"gel {str(r['frozen_end'])[:10]}  fwd {r['fwd_bars']:4d} barres  SR {sr}  t {t} (exigé {z})")
+    return 0
+
+
+def cmd_lab(args) -> int:
+    """Rapport du labo : entonnoir, puissance, edges confirmés hors échantillon, portefeuille paper."""
+    from .lab import lab_report
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    if args.power:
+        from .pipeline import Pipeline
+        p = Pipeline(cfg, sources={})
+        try:
+            p.cache.refresh()
+            p.refresh_lab(force=True)
+        finally:
+            p.close()
+            p.store.close()
+    with Store(cfg.settings.data_dir) as st:
+        rep = lab_report(st)
+    if args.json:
+        print(json.dumps(rep, indent=2, default=str, ensure_ascii=False))
+        return 0
+    f = rep["funnel"]
+    print(f"Méthodologie : {rep['methodology']}   espace épuisé : {'oui' if rep['space'] else 'non'}")
+    print(f"Hypothèses : {f['hypotheses']}")
+    print(f"Verdicts   : {f['verdicts']}")
+    print(f"Registre   : {f['registry']}   watchlist : {f['watchlist']}   paper : {f['paper']}")
+    pw = rep.get("power")
+    if pw:
+        print(f"\nPuissance (T_IS={pw['t_is']} barres, N_eff={pw['n_eff']:.0f}, {pw['n_cells']} cellules) :")
+        cats = list(pw["weights"])
+        print("  Sharpe  local  " + "  ".join(f"{c:>8}" for c in cats))
+        for r in pw["rows"]:
+            print(f"  {r['sharpe']:>6.2f}  {r['p_local']:>5.0%}  " + "  ".join(f"{r['p_detect'][c]:>8.0%}" for c in cats))
+        print("  Sharpe détectable à 50 % : " + ", ".join(
+            f"{c} {v:.2f}" if v is not None else f"{c} > 3" for c, v in pw["min_detectable_sharpe"].items()))
+    else:
+        print("\nPuissance : pas encore calculée (au prochain cycle, ou `edgerunner lab --power`)")
+    print(f"\nConfirmés hors échantillon : {len(rep['confirmed'])}")
+    for c in rep["confirmed"]:
+        print(f"  {c['asset_key']} {c['family']} {c['params']} t={c['fwd_t']:.2f} (exigé {c['z_required']:.2f})")
+    pf = rep["portfolio"]
+    if pf.get("n_days"):
+        sr = f"{pf['sharpe']:.2f}" if pf.get("sharpe") is not None else "—"
+        print(f"\nPortefeuille paper du labo : {pf['n_books']} portefeuilles, {pf['n_days']} jours, "
+              f"rendement {pf['total_return']:+.2%}, Sharpe {sr}, max DD {pf['max_dd']:.1%}")
     return 0
 
 
@@ -280,6 +331,10 @@ def main(argv: list[str] | None = None) -> int:
     w.add_argument("--status", choices=["watching", "confirmed", "failed", "expired", "pruned"])
     w.set_defaults(fn=cmd_watchlist)
     sub.add_parser("universe", help="Liste l'univers d'actifs").set_defaults(fn=cmd_universe)
+    lb = sub.add_parser("lab", help="Rapport du labo : entonnoir, puissance, confirmés, portefeuille paper")
+    lb.add_argument("--power", action="store_true", help="recalcule l'analyse de puissance maintenant")
+    lb.add_argument("--json", action="store_true", help="sortie JSON complète")
+    lb.set_defaults(fn=cmd_lab)
     sub.add_parser("compact", help="Allège la base (métriques des rejets) puis VACUUM").set_defaults(fn=cmd_compact)
     rr = sub.add_parser("reset-research", help="Archive la base de recherche et repart à zéro (barres gardées)")
     rr.add_argument("--yes", action="store_true", help="Confirme l'archivage")

@@ -150,9 +150,10 @@ def prepare_dataset(key: str, raw: pd.DataFrame, kind: str = "price") -> Dataset
 class DatasetCache:
     """Cache LRU des datasets préparés, invalidé quand les barres changent."""
 
-    def __init__(self, store: Store, maxsize: int = 64):
+    def __init__(self, store: Store, maxsize: int = 64, baskets: dict | None = None):
         self.store = store
         self.maxsize = maxsize
+        self.baskets = baskets or {}  # Settings.baskets : paniers cross-section construits à la volée
         self._cache: OrderedDict[str, tuple[tuple, Dataset]] = OrderedDict()
         self._assets: dict[str, dict] | None = None
         self.hits = 0
@@ -183,6 +184,15 @@ class DatasetCache:
             self.hits += 1
             return hit[1]
         self.misses += 1
+        if key in self.baskets:
+            from .xsection import build_basket  # import local : xsection dépend de ce module
+            spec = self.baskets[key]
+            ds = build_basket(key, {k: self.get(k) for k in spec["members"]}, spec.get("classes"))
+            if ds is None:
+                return None
+            self._cache[key] = (version, ds)
+            self._cache.move_to_end(key)
+            return ds
         raw = self.store.read_bars(key)
         if raw is None or len(raw) == 0:
             return None

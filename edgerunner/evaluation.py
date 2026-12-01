@@ -266,8 +266,9 @@ def robust_trial_variance(trial_srs, n_obs: int, min_trials: int = 10) -> float:
     return max(mad ** 2, floor)
 
 
-def segment_metrics(r: np.ndarray, pos: np.ndarray, turnover: np.ndarray, ppy: float) -> dict:
-    trades = int((turnover > 1e-12).sum())
+def segment_metrics(r: np.ndarray, pos: np.ndarray, events: np.ndarray, ppy: float) -> dict:
+    """`events` = barres où un trade est ouvert (cf. `BacktestResult.trade_events`)."""
+    trades = int(np.asarray(events, bool).sum())
     active = r[np.abs(pos) > 0]
     gains, losses = active[active > 0].sum(), -active[active < 0].sum()
     return {
@@ -297,7 +298,7 @@ def evaluate(bt: BacktestResult, ppy: float, n_trials: int, var_trials: float | 
     """var_trials : variance (par période) des Sharpe entre essais ; None = variance sous H0."""
     r = bt.returns.to_numpy()
     pos = bt.positions.to_numpy()
-    to = bt.turnover.to_numpy()
+    to = bt.trade_events()
     a = bt.asset_returns.to_numpy()
     n = len(r)
     if n < min_bars:
