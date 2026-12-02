@@ -96,6 +96,20 @@ class WatchlistSettings:
 
 
 @dataclass
+class PreregSettings:
+    """Piste confirmatoire : une poignée d'hypothèses fixées À L'AVANCE (paramètres canoniques de
+    la littérature, section `preregistered`), testées sans aucune recherche, donc sans DSR ni FDR
+    sur des milliers de cellules. Contrôle du risque : Holm sur toutes les hypothèses jamais
+    déclarées (historique), Bonferroni sur hypothèses × checkpoints (forward)."""
+    enabled: bool = True
+    alpha_hist: float = 0.05        # FWER du test historique (Holm, unilatéral)
+    alpha_fwd: float = 0.05         # FWER du test forward (moitié portefeuille, moitié individuel)
+    min_hist_bars: int = 750        # barres actives minimales avant le gel (sinon on attend)
+    fwd_min_bars: int = 252         # un checkpoint forward tous les N barres
+    fwd_max_bars: int = 1260        # dernier checkpoint : sans confirmation -> 'expired'
+
+
+@dataclass
 class Settings:
     data_dir: Path
     history_start: str = "2010-01-01"
@@ -125,6 +139,10 @@ class Settings:
     thresholds: Thresholds = field(default_factory=Thresholds)
     paper: PaperSettings = field(default_factory=PaperSettings)
     watchlist: WatchlistSettings = field(default_factory=WatchlistSettings)
+    prereg: PreregSettings = field(default_factory=PreregSettings)
+    # Hypothèses pré-enregistrées RÉSOLUES (section `preregistered`) : [{name, asset_key, family,
+    # params, test, rationale}]
+    preregistered: list[dict] = field(default_factory=list)
     # Paniers cross-section RÉSOLUS : {clé panier: {"name", "members": [clés], "classes": {clé: classe}}}
     # (construits par load_config depuis la section `baskets` ; vides = pas de cross-section)
     baskets: dict[str, dict] = field(default_factory=dict)
@@ -204,11 +222,20 @@ def _build_settings(raw: dict) -> Settings:
     wl_known = {f.name for f in fields(WatchlistSettings)}
     if set(wl_raw) - wl_known:
         raise ConfigError(f"Paramètres watchlist inconnus: {sorted(set(wl_raw) - wl_known)}")
+    pr_raw = raw.pop("prereg", {}) or {}
+    pr_known = {f.name for f in fields(PreregSettings)}
+    if set(pr_raw) - pr_known:
+        raise ConfigError(f"Paramètres prereg inconnus: {sorted(set(pr_raw) - pr_known)}")
     env_dir = os.environ.get("EDGERUNNER_DATA_DIR")
     data_dir = Path(os.path.expanduser(env_dir or raw.pop("data_dir", "~/.edgerunner")))
     raw.pop("data_dir", None)
     s = Settings(data_dir=data_dir, thresholds=Thresholds(**th_raw), paper=PaperSettings(**paper_raw),
-                 watchlist=WatchlistSettings(**wl_raw), **raw)
+                 watchlist=WatchlistSettings(**wl_raw), prereg=PreregSettings(**pr_raw), **raw)
+    pr = s.prereg
+    if (not 0 < pr.alpha_hist < 1 or not 0 < pr.alpha_fwd < 1 or pr.min_hist_bars < 100
+            or pr.fwd_min_bars < 10 or pr.fwd_max_bars < pr.fwd_min_bars):
+        raise ConfigError("prereg : alphas dans ]0, 1[, min_hist_bars >= 100, fwd_min_bars >= 10, "
+                          "fwd_max_bars >= fwd_min_bars")
     wl = s.watchlist
     if wl.max_size < 0 or wl.min_bars < 10 or wl.max_bars < wl.min_bars or not 0 < wl.alpha < 1:
         raise ConfigError("watchlist : max_size >= 0, min_bars >= 10, max_bars >= min_bars, alpha dans ]0, 1[")
@@ -247,6 +274,44 @@ def _resolve_baskets(raw: list, assets: list[AssetSpec]) -> dict[str, dict]:
         key = f"basket:{b['name']}:{tf}"
         out[key] = {"name": b["name"], "members": [a.key for a in members],
                     "classes": {a.key: a.asset_class for a in members}}
+    return out
+
+
+PREREG_TESTS = ("mean", "alpha")
+
+
+def _resolve_preregistered(raw: list) -> list[dict]:
+    """Section `preregistered` -> [{name, asset_key, family, params, test, rationale}].
+    Famille et paramètres sont vérifiés ici ; l'actif ne l'est pas (une config de test peut
+    remplacer l'univers) : une hypothèse dont l'actif n'existe pas attend simplement ses données."""
+    from .signals import FAMILIES  # import tardif : signals n'a pas besoin de la config
+
+    out, names = [], set()
+    for h in raw or []:
+        for k in ("name", "asset", "family", "params"):
+            if k not in h:
+                raise ConfigError(f"Hypothèse pré-enregistrée sans '{k}': {h}")
+        name = str(h["name"])
+        if name in names:
+            raise ConfigError(f"Hypothèse pré-enregistrée en double: {name}")
+        names.add(name)
+        fam = FAMILIES.get(h["family"])
+        if fam is None:
+            raise ConfigError(f"{name} : famille inconnue {h['family']!r}")
+        params = dict(h["params"] or {})
+        missing = set(fam.grid) - set(params)
+        if missing or not fam.valid(params):
+            raise ConfigError(f"{name} : paramètres invalides pour {fam.name} (manquants: {sorted(missing)})")
+        if fam.needs_leader:
+            raise ConfigError(f"{name} : familles à leader non prises en charge")
+        asset = str(h["asset"])
+        if fam.basket != asset.startswith("basket:"):
+            raise ConfigError(f"{name} : {fam.name} exige un {'panier' if fam.basket else 'actif'}, pas {asset}")
+        test = h.get("test", "mean")
+        if test not in PREREG_TESTS:
+            raise ConfigError(f"{name} : test {test!r} inconnu (valides: {PREREG_TESTS})")
+        out.append({"name": name, "asset_key": asset, "family": fam.name, "params": params, "test": test,
+                    "rationale": str(h.get("rationale") or "")})
     return out
 
 
@@ -324,4 +389,5 @@ def load_config(path: str | Path | None = None, overrides: dict | None = None) -
     source_types = {k: (v or {}).get("type", k) for k, v in (raw.get("sources") or {}).items()}
     assets = [a for a in _build_universe(raw.get("universe", []), source_types) if a.source in sources]
     settings.baskets = _resolve_baskets(raw.get("baskets") or [], assets)
+    settings.preregistered = _resolve_preregistered(raw.get("preregistered") or [])
     return Config(settings=settings, sources=sources, assets=assets)

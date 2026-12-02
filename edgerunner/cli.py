@@ -6,6 +6,7 @@
     edgerunner stop
     edgerunner universe
     edgerunner paper [--all]
+    edgerunner prereg [--refresh] [--json]   (piste confirmatoire pré-enregistrée)
     edgerunner compact          (allège la base : métriques des rejets + VACUUM)
     edgerunner reset-research   (archive state.db et repart à zéro ; les barres sont gardées)
 """
@@ -81,6 +82,7 @@ def cmd_dashboard(args) -> int:
 
 
 def cmd_status(args) -> int:
+    from .prereg import prereg_report
     from .storage import Store
 
     cfg = load_config(args.config)
@@ -102,6 +104,7 @@ def cmd_status(args) -> int:
             "space_exhausted": bool(st.get_kv("space_exhausted")),
             "confirmed_oos": st.watch_count("confirmed"),
             "min_detectable_sharpe": (st.get_kv("lab_power") or {}).get("min_detectable_sharpe"),
+            "prereg": prereg_report(st)["counts"],
             "top_edges": [
                 {k: r.get(k) for k in ("asset_key", "family", "params", "score", "is_sharpe", "oos_sharpe", "dsr")}
                 for r in st.top_results("validated", limit=10)
@@ -216,11 +219,68 @@ def cmd_lab(args) -> int:
     print(f"\nConfirmés hors échantillon : {len(rep['confirmed'])}")
     for c in rep["confirmed"]:
         print(f"  {c['asset_key']} {c['family']} {c['params']} t={c['fwd_t']:.2f} (exigé {c['z_required']:.2f})")
+    pc = rep.get("prereg", {}).get("counts") or {}
+    if pc:
+        print(f"Pré-enregistrées : {pc['registered']} gelées, {pc['supported']} soutenues par l'historique, "
+              f"{pc['confirmed']} confirmées forward (`edgerunner prereg`)")
     pf = rep["portfolio"]
     if pf.get("n_days"):
         sr = f"{pf['sharpe']:.2f}" if pf.get("sharpe") is not None else "—"
         print(f"\nPortefeuille paper du labo : {pf['n_books']} portefeuilles, {pf['n_days']} jours, "
               f"rendement {pf['total_return']:+.2%}, Sharpe {sr}, max DD {pf['max_dd']:.1%}")
+    return 0
+
+
+def _fmt(v, spec: str = ".2f", none: str = "—") -> str:
+    return none if v is None else format(v, spec)
+
+
+def cmd_prereg(args) -> int:
+    """Piste confirmatoire : hypothèses fixées à l'avance, test historique (Holm) et forward."""
+    from .prereg import prereg_report
+    from .storage import Store
+
+    cfg = load_config(args.config)
+    if args.refresh:  # exécute l'étape tout de suite (sans attendre le prochain cycle du runner)
+        from .pipeline import Pipeline
+        p = Pipeline(cfg, sources={})
+        try:
+            p.cache.refresh()
+            p._sync_baskets()
+            p.prereg_step()
+        finally:
+            p.close()
+            p.store.close()
+    with Store(cfg.settings.data_dir) as st:
+        rep = prereg_report(st)
+    if args.json:
+        print(json.dumps(rep, indent=2, default=str, ensure_ascii=False))
+        return 0
+    meta, c = rep["meta"], rep["counts"]
+    print(f"Hypothèses pré-enregistrées : {rep['declared']} déclarées (m de la correction), {c['active']} actives, "
+          f"{c['registered']} gelées")
+    if meta:
+        print(f"Historique : Holm à {meta['alpha_hist']:.0%} (1er seuil z={meta['z_hist']:.2f})   "
+              f"Forward : checkpoints tous les {meta['fwd_min_bars']} barres, {meta['n_looks']} regards, "
+              f"z individuel={meta['z_ind']:.2f}, z portefeuille={meta['z_pf']:.2f}")
+    print(f"\n{'nom':<18} {'gel':<11} {'ans':>5} {'SR hist':>7} {'t':>6} {'S50':>5}  {'historique':<13} "
+          f"{'fwd':>5} {'SR fwd':>6} {'t fwd':>6}  forward")
+    for r in rep["hypotheses"]:
+        frozen = (r["frozen_end"] or "")[:10] or "—"
+        name = r["name"] + (" (retirée)" if r["status"] == "withdrawn" else "")
+        print(f"{name:<18} {frozen:<11} {_fmt(r.get('hist_years'), '.1f'):>5} {_fmt(r.get('hist_sharpe')):>7} "
+              f"{_fmt(r.get('hist_t')):>6} {_fmt(r.get('hist_detectable_sharpe')):>5}  {r['hist_verdict']:<13} "
+              f"{r['fwd_bars']:>5} {_fmt(r.get('fwd_sharpe')):>6} {_fmt(r.get('fwd_t')):>6}  {r['fwd_status']}")
+    print("  S50 = Sharpe annuel net détecté une fois sur deux par le test historique")
+    pf = rep.get("portfolio")
+    if pf:
+        print(f"\nPortefeuille équipondéré : {pf['members']} hypothèses, {pf['bars']} barres forward, "
+              f"rendement {pf['total_return']:+.2%}, Sharpe {_fmt(pf.get('sharpe'))}, "
+              f"t {_fmt(pf.get('t'))} (exigé {pf['z_required']:.2f}) -> {pf['status']}")
+    fd = rep["fwd_detectable_sharpe"]
+    if fd.get("portfolio") is not None:
+        print(f"Forward, Sharpe détectable à 50 % au dernier checkpoint : portefeuille {fd['portfolio']:.2f}, "
+              f"individuel {fd['individual']:.2f}")
     return 0
 
 
@@ -335,6 +395,10 @@ def main(argv: list[str] | None = None) -> int:
     lb.add_argument("--power", action="store_true", help="recalcule l'analyse de puissance maintenant")
     lb.add_argument("--json", action="store_true", help="sortie JSON complète")
     lb.set_defaults(fn=cmd_lab)
+    pr = sub.add_parser("prereg", help="Piste confirmatoire : hypothèses pré-enregistrées, Holm historique, forward")
+    pr.add_argument("--refresh", action="store_true", help="exécute l'étape maintenant (gel, tests)")
+    pr.add_argument("--json", action="store_true", help="sortie JSON complète")
+    pr.set_defaults(fn=cmd_prereg)
     sub.add_parser("compact", help="Allège la base (métriques des rejets) puis VACUUM").set_defaults(fn=cmd_compact)
     rr = sub.add_parser("reset-research", help="Archive la base de recherche et repart à zéro (barres gardées)")
     rr.add_argument("--yes", action="store_true", help="Confirme l'archivage")

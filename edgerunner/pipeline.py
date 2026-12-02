@@ -23,6 +23,7 @@ from .collector import Collector, build_sources
 from .config import Config
 from .evaluation import bh_cutoff, rescale_dsr, robust_trial_variance
 from .labops import METHODOLOGY, SHARPE_MAX, LabOps  # noqa: F401  (ré-exportés)
+from .prereg import PreregStage
 from .processing import DatasetCache
 from .research import ResearchEngine
 from .signals import FAMILIES
@@ -49,8 +50,9 @@ def _never() -> bool:
     return False
 
 
-class Pipeline(ForwardStages, LabOps):
-    """Cycle de recherche. Étapes forward : stages.py ; opérations du labo : labops.py."""
+class Pipeline(ForwardStages, LabOps, PreregStage):
+    """Cycle de recherche. Étapes forward : stages.py ; opérations du labo : labops.py ;
+    piste confirmatoire pré-enregistrée : prereg.py."""
 
     def __init__(self, config: Config, store: Store | None = None, sources: dict | None = None,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
@@ -620,6 +622,10 @@ class Pipeline(ForwardStages, LabOps):
             return out
         self.heartbeat("watch")
         out["watch"] = self.watch_forward(should_stop)
+        if should_stop():
+            return out
+        self.heartbeat("prereg")
+        out["prereg"] = self.prereg_step(should_stop)
         if should_stop():
             return out
         self.heartbeat("paper")

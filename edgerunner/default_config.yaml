@@ -134,6 +134,17 @@ settings:
     max_bars: 750                 # dernier checkpoint : sans confirmation -> 'expired'
     alpha: 0.05                   # risque global de fausse confirmation
 
+  # Piste confirmatoire pré-enregistrée (hypothèses : section `preregistered` en fin de fichier).
+  # Pas de recherche -> pas de DSR ni de FDR sur ~2 000 cellules : un edge de Sharpe ~0,7 devient
+  # détectable sur l'historique, contre ~1,8 pour la recherche exploratoire.
+  prereg:
+    enabled: true
+    alpha_hist: 0.05              # Holm sur toutes les hypothèses jamais déclarées (unilatéral)
+    alpha_fwd: 0.05               # moitié : portefeuille équipondéré ; moitié : Bonferroni individuel
+    min_hist_bars: 750            # barres avec position avant le gel, sinon on attend les données
+    fwd_min_bars: 252             # un checkpoint forward par an
+    fwd_max_bars: 1260            # 5 ans sans confirmation -> 'expired'
+
 sources:
   yahoo:
     enabled: true
@@ -379,3 +390,66 @@ baskets:
   - {name: crypto, groups: [crypto]}
   - name: multi_asset               # allocation tactique : une jambe par grande classe
     symbols: [SPY, IWM, EFA, EEM, TLT, IEF, LQD, HYG, TIP, GLD, DBC, USO]
+
+# ---------------------------------------------------------------------------------------------
+# Hypothèses PRÉ-ENREGISTRÉES (piste confirmatoire). Règles :
+#  * paramètres canoniques de la littérature, choisis SANS regarder les résultats de la base ;
+#  * toute hypothèse déclarée compte pour toujours dans la correction (Holm / Bonferroni), même
+#    retirée : modifier une ligne crée une NOUVELLE hypothèse et retire l'ancienne. Bricoler la
+#    liste après avoir vu les résultats rend donc la barre plus haute, jamais plus basse ;
+#  * gel à la première date où l'actif a assez d'historique : le test historique ne porte que sur
+#    les barres <= gel (calculé une fois), le test forward que sur les barres postérieures.
+# test: mean  -> rendement net moyen > 0 (t-stat Newey-West) ; stratégies long/short.
+# test: alpha -> intercept vs le benchmark (panier équipondéré / buy & hold) > 0 ; long-only.
+preregistered:
+  - name: mom_sectors
+    asset: "basket:sectors:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum d'industries 12-1 (Moskowitz & Grinblatt 1999)"
+  - name: mom_countries
+    asset: "basket:countries:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum de pays 12-1 (Asness, Liew & Stevens 1997 ; Asness, Moskowitz & Pedersen 2013)"
+  - name: mom_commodities
+    asset: "basket:commodities:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum relatif des matières premières (Erb & Harvey 2006 ; AMP 2013)"
+  - name: mom_fx
+    asset: "basket:fx:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum de devises (Menkhoff, Sarno, Schmeling & Schrimpf 2012)"
+  - name: carry_fx
+    asset: "basket:fx:1d"
+    family: xs_carry
+    params: {top: 0.34, mode: long_short, rebalance: 21, smooth: 21}
+    rationale: "Carry de devises (Lustig & Verdelhan 2007 ; Koijen, Moskowitz, Pedersen & Vrugt 2018)"
+  - name: trend_multi_asset
+    asset: "basket:multi_asset:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "Time-series momentum 12 mois diversifié (Moskowitz, Ooi & Pedersen 2012)"
+  - name: trend_commodities
+    asset: "basket:commodities:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "TSMOM 12 mois sur matières premières (MOP 2012 ; Hurst, Ooi & Pedersen 2017)"
+  - name: trend_fx
+    asset: "basket:fx:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "TSMOM 12 mois sur devises (MOP 2012)"
+  - name: trend_crypto
+    asset: "basket:crypto:1d"
+    family: xs_trend
+    params: {lookback: 21, mode: long_short, weighting: inv_vol, rebalance: 5}
+    rationale: "Momentum série temporelle 1-4 semaines des cryptos (Liu & Tsyvinski 2021)"
+  - name: lowvol_sectors
+    asset: "basket:sectors:1d"
+    family: xs_lowvol
+    params: {window: 252, top: 0.34, mode: long_only, rebalance: 21}
+    test: alpha
+    rationale: "Anomalie low-vol / low-beta (Baker, Bradley & Wurgler 2011 ; Frazzini & Pedersen 2014)"

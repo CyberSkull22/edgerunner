@@ -92,6 +92,7 @@ def lab_portfolio(rows: list[dict], ppy: float = 252.0, max_points: int = 400) -
 
 def lab_report(store, methodology: str | None = None) -> dict:
     """Entonnoir complet du labo, lisible par `edgerunner lab`, le dashboard et l'API."""
+    from .prereg import prereg_report  # prereg importe paper, qui n'a pas besoin du labo
     watch = store.watch_counts()
     confirmed = store.watchlist(status="confirmed", limit=50)
     return {
@@ -110,4 +111,5 @@ def lab_report(store, methodology: str | None = None) -> dict:
         "power": store.get_kv("lab_power"),
         "portfolio": lab_portfolio(store.paper_returns()),
         "space": store.get_kv("space_exhausted"),
+        "prereg": prereg_report(store),
     }

@@ -23,6 +23,7 @@ from typing import Any, Iterable, Iterator
 import pandas as pd
 
 from .storage_forward import ForwardStore
+from .storage_prereg import PREREG_SCHEMA, PreregStore
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS assets (
@@ -218,7 +219,7 @@ CREATE TABLE IF NOT EXISTS events (
     stage TEXT NOT NULL,
     message TEXT NOT NULL
 );
-"""
+""" + PREREG_SCHEMA
 
 ASSET_FIELDS = {
     "first_bar", "last_bar", "n_bars", "last_fetch", "fail_count",
@@ -261,7 +262,7 @@ def safe_filename(key: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]", "_", key)
 
 
-class Store(ForwardStore):
+class Store(ForwardStore, PreregStore):
     def __init__(self, data_dir: str | Path):
         self.data_dir = Path(data_dir)
         self.data_dir.mkdir(parents=True, exist_ok=True)

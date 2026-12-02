@@ -254,6 +254,45 @@ paper actifs. Rien n'y est recalculé.
 
 Dashboard : carte **Labo** (entonnoir, puissance, courbe du portefeuille paper), API `/api/lab`.
 
+## Piste confirmatoire pré-enregistrée
+
+L'analyse de puissance montre que la recherche exploratoire ne détecte, une fois sur deux, que des
+edges de Sharpe net ≈ 1,8 : c'est le prix du DSR (sélection dans la cellule) et du FDR sur ~2 000
+cellules. Les primes documentées (momentum, trend, carry, low-vol) sont plutôt à 0,3-0,8. La
+recherche est donc aveugle à ce qui a le plus de chances d'exister, et ajouter des hypothèses
+n'y change rien (chaque cellule de plus relève la barre).
+
+La piste confirmatoire ne cherche rien. Une dizaine d'hypothèses sont fixées **à l'avance** dans
+la section `preregistered` de la config (paramètres canoniques de la littérature, une ligne de
+justification chacune) et chacune est **un seul test** :
+
+| Test | Données | Contrôle | Verdict |
+|---|---|---|---|
+| historique | barres ≤ gel, calculé une fois | Holm à `alpha_hist` (5 %) sur **toutes** les hypothèses jamais déclarées | `supported` |
+| forward individuel | barres > gel, checkpoints tous les `fwd_min_bars` (252) jusqu'à `fwd_max_bars` (1 260) | Bonferroni hypothèses × checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
+| forward portefeuille | moyenne équipondérée de toutes les hypothèses actives | Bonferroni sur les checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
+
+- **Gel** : à la première date où l'hypothèse a `min_hist_bars` barres avec position. Le test
+  historique ne voit que les barres antérieures et n'est jamais recalculé ; un verdict forward
+  final n'est jamais réécrit.
+- `test: mean` (stratégies long/short) : t-stat Newey-West du rendement net moyen.
+  `test: alpha` (long-only, ex. low-vol) : intercept contre le benchmark (panier équipondéré) ;
+  en forward, la stratégie est couverte du bêta estimé **avant** le gel.
+- **Pas de bricolage** : l'identité d'une hypothèse est (actif, famille, paramètres, test). Modifier
+  une ligne crée une nouvelle hypothèse et retire l'ancienne, qui continue de compter dans m :
+  ajuster la liste après avoir vu les résultats rend la barre plus haute, jamais plus basse.
+- **Puissance** : avec ~10 hypothèses et 10-15 ans d'historique, le Sharpe détecté une fois sur
+  deux par le test historique est ≈ 0,7 (colonne `S50` de `edgerunner prereg`). En forward, il
+  faut ≈ 1,2 sur 5 ans pour le portefeuille et ≈ 1,5 pour une hypothèse seule : le portefeuille
+  est le test le plus puissant.
+- **Limite** : la littérature qui a inspiré ces paramètres a vu une partie des années testées.
+  Un `supported` historique est un indice fort, pas une preuve ; seul `confirmed` (forward) en est une.
+- Pas d'échec anticipé en forward : un edge de Sharpe 0,7 a une chance sur quatre d'être négatif
+  après un an.
+
+`edgerunner prereg` (`--refresh` exécute l'étape tout de suite), ligne dans `edgerunner lab` et
+`status`, API `/api/prereg`. Étape `prereg` du cycle, après la watchlist.
+
 ## Robustesse 24/7
 
 - Chaque hypothèse est commitée individuellement (SQLite WAL) ; ID = hash déterministe → aucun doublon.
@@ -360,6 +399,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_forever.ps1 -Dashboard
 | `test_methodology.py` (watchlist) | sur 300 candidats nuls, ≤ 1 fausse confirmation malgré les regards successifs ; un vrai edge est confirmé ; seules les barres postérieures au gel comptent, la date de gel ne bouge jamais |
 | `test_xsection.py` | Pour **chaque famille de panier × chaque jeu de paramètres** : poids bornés, exposition brute ≤ 1, **aucun look-ahead** ; membre classé seulement après sa création ; momentum relatif planté capté ; coûts ∝ turnover ; carry au prorata des jours calendaires ; `voltarget` ne gonfle pas les trades |
 | `test_lab.py` | paniers dans le pipeline (**parallèle = séquentiel**), carry FX, poids du FDR (moyenne 1), migration sans perte du suivi forward, mode espace épuisé, puissance monotone, portefeuille du labo, watchlist prioritaire pour les validés |
+| `test_prereg.py` | Holm ; test historique (chauffe exclue, alpha insensible au bêta, **barres postérieures au gel ignorées**) ; ≤ α de fausses confirmations forward malgré 5 regards ; portefeuille équipondéré ; config invalide refusée ; gel, forward, verdicts finaux jamais réécrits ; **hypothèse retirée toujours comptée** |
 | `test_regression.py` | **golden master** : toute modif qui change les chiffres échoue. Si voulu : `pytest tests/test_regression.py --update-golden` |
 
 La CI GitHub Actions lance la suite sur Ubuntu + Windows à chaque push.

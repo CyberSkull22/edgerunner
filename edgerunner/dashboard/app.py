@@ -151,6 +151,11 @@ def create_app(data_dir: str | Path, cost_lookup: dict | None = None, settings: 
         from ..lab import lab_report
         return _clean_json(cached("lab", lambda: lab_report(store()), ttl=30.0))
 
+    @app.get("/api/prereg")
+    def prereg_api():
+        from ..prereg import prereg_report
+        return _clean_json(cached("prereg", lambda: prereg_report(store()), ttl=30.0))
+
     @app.get("/api/registry")
     def registry(status: str | None = Query(None), limit: int = Query(500, ge=1, le=5000)):
         return _clean_json(store().registry(status=status or None, limit=limit))
