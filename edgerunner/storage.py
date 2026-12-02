@@ -56,7 +56,9 @@ CREATE TABLE IF NOT EXISTS hypotheses (
     updated_at REAL,
     error TEXT
 );
-CREATE INDEX IF NOT EXISTS idx_hyp_status ON hypotheses(status, asset_key);
+-- Ordre de réservation (statut, actif, date) : la file se lit dans l'index, sans trier des
+-- millions de lignes à chaque lot (27 s par lot sur 3,5 M hypothèses avec l'ancien index).
+CREATE INDEX IF NOT EXISTS idx_hyp_claim ON hypotheses(status, asset_key, created_at);
 CREATE TABLE IF NOT EXISTS results (
     hyp_id TEXT PRIMARY KEY,
     asset_key TEXT NOT NULL,
@@ -230,7 +232,7 @@ MIGRATIONS = [
     ("paper_books", "prev_position", "REAL"),
 ]
 # Remplacés par des index couvrants (cf. SCHEMA) : même préfixe, donc redondants.
-OBSOLETE_INDEXES = ("idx_res_verdict", "idx_res_asset", "idx_res_cell")
+OBSOLETE_INDEXES = ("idx_res_verdict", "idx_res_asset", "idx_res_cell", "idx_hyp_status")
 WAL_SIZE_LIMIT = 64 * 1024 * 1024
 RESULT_COLUMNS = [
     "hyp_id", "asset_key", "family", "verdict", "score", "is_sharpe", "is_sr_pp",
@@ -448,13 +450,20 @@ class Store(ForwardStore):
         """Réserve atomiquement n hypothèses (pending ou location expirée)."""
         now = time.time() if now is None else now
         with self.tx() as c:
+            # deux requêtes sans OR : chacune lit idx_hyp_claim dans l'ordre (pas de tri global)
+            ids = [r[0] for r in c.execute(
+                "SELECT id FROM hypotheses WHERE status='running' AND lease_until < ? "
+                "ORDER BY asset_key, created_at LIMIT ?", (now, n))]
+            if len(ids) < n:
+                ids += [r[0] for r in c.execute(
+                    "SELECT id FROM hypotheses WHERE status='pending' AND (lease_until IS NULL OR lease_until < ?) "
+                    "ORDER BY asset_key, created_at LIMIT ?", (now, n - len(ids)))]
+            if not ids:
+                return []
             rows = c.execute(
-                "UPDATE hypotheses SET status='running', lease_until=?, updated_at=? "
-                "WHERE id IN (SELECT id FROM hypotheses WHERE "
-                "(status='pending' AND (lease_until IS NULL OR lease_until < ?)) "
-                "OR (status='running' AND lease_until < ?) "
-                "ORDER BY asset_key, created_at LIMIT ?) RETURNING *",
-                (now + lease_seconds, now, now, now, n),
+                f"UPDATE hypotheses SET status='running', lease_until=?, updated_at=? "
+                f"WHERE id IN ({','.join('?' * len(ids))}) RETURNING *",
+                (now + lease_seconds, now, *ids),
             ).fetchall()
         out = []
         for r in rows:
@@ -640,6 +649,14 @@ class Store(ForwardStore):
         out["buried"] = self.conn.execute("SELECT COUNT(*) FROM graveyard").fetchone()[0]
         return out
 
+    def has_claimable(self, now: float | None = None) -> bool:
+        """Reste-t-il au moins une hypothèse réservable ? (s'arrête à la première trouvée : le
+        COUNT complet coûte 15 s sur une file de 3,5 M hypothèses)."""
+        now = time.time() if now is None else now
+        q = ("SELECT 1 FROM hypotheses WHERE status='pending' AND (lease_until IS NULL OR lease_until < ?) LIMIT 1",
+             "SELECT 1 FROM hypotheses WHERE status='running' AND lease_until < ? LIMIT 1")
+        return any(self.conn.execute(sql, (now,)).fetchone() is not None for sql in q)
+
     def claimable_count(self, now: float | None = None) -> int:
         now = time.time() if now is None else now
         return self.conn.execute(
@@ -796,7 +813,8 @@ class Store(ForwardStore):
                 (key, name, "basket", key.rsplit(":", 1)[-1], "basket", name, first_bar, last_bar,
                  int(n_bars), last_fetch, dumps(quality or {})))
 
-    def migrate_methodology(self, untradable: Iterable[str], neff_reset: Iterable[str], now: float) -> dict:
+    def migrate_methodology(self, untradable: Iterable[str], neff_reset: Iterable[str], now: float,
+                            progress=None, batch: int = 100_000) -> dict:
         """Changement de méthodologie SANS perdre le suivi forward : supprime les hypothèses des
         actifs devenus non tradables (sauf celles déjà suivies : registre, watchlist, paper), remet
         TOUT le reste en file (réévaluation complète par le circuit normal, cycle de vie compris)
@@ -816,9 +834,19 @@ class Store(ForwardStore):
                 chunk = neff_reset[i:i + 200]
                 out["neff_cleared"] += c.execute(
                     f"DELETE FROM cell_neff WHERE asset_key IN ({','.join('?' * len(chunk))})", chunk).rowcount
-            out["requeued"] = c.execute(
-                "UPDATE hypotheses SET status='pending', lease_until=NULL, attempts=0, updated_at=? "
-                "WHERE status IN ('done','error')", (now,)).rowcount
+        # remise en file par lots (une transaction chacun) : WAL borné, heartbeat entretenu ;
+        # idempotent, donc une migration interrompue reprend simplement au démarrage suivant
+        while True:
+            with self.tx() as c:
+                n = c.execute(
+                    "UPDATE hypotheses SET status='pending', lease_until=NULL, attempts=0, updated_at=? "
+                    "WHERE rowid IN (SELECT rowid FROM hypotheses WHERE status IN ('done','error') LIMIT ?)",
+                    (now, batch)).rowcount
+            out["requeued"] += n
+            if progress is not None:
+                progress(out["requeued"])
+            if n < batch:
+                break
         return out
 
     def trial_stats(self, asset_key: str) -> tuple[int, float | None]:

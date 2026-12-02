@@ -29,7 +29,8 @@ class LabOps:
         now = self.clock()
         untradable = [a.key for a in self.config.assets if not a.tradable]
         neff_reset = [a.key for a in self.config.assets if a.asset_class == "fx"] + list(self.s.baskets)
-        out = self.store.migrate_methodology(untradable, neff_reset, now)
+        self.heartbeat("migrate")
+        out = self.store.migrate_methodology(untradable, neff_reset, now, progress=lambda n: self.heartbeat("migrate"))
         self.store.set_kv("methodology", METHODOLOGY)
         self.store.set_kv("space_exhausted", None)
         self.store.set_kv("lab_power", None)

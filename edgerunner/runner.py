@@ -116,7 +116,7 @@ class Runner:
         """Après une migration de méthodologie, une fois la file vidée : VACUUM (rend au disque
         la place des métriques allégées). Heartbeat 'maintenance' : aucun autre runner ne
         prend la main pendant l'opération, même si elle dure plus que `stale_after`."""
-        if not self.store.get_kv("vacuum_due") or self.store.claimable_count(self.clock()) > 0:
+        if not self.store.get_kv("vacuum_due") or self.store.has_claimable(self.clock()):
             return
         self.heartbeat("vacuum", state="maintenance")
         self.store.log_event("info", "runner", "Maintenance : VACUUM de la base après migration")

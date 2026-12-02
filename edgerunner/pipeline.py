@@ -643,7 +643,7 @@ class Pipeline(ForwardStages, LabOps):
         - le dernier cycle a encore trouvé des hypothèses nouvelles (espace non épuisé).
         Avant ce correctif, le runner dormait idle_sleep (120 s) entre chaque lot de 400
         hypothèses alors que l'espace de recherche était loin d'être épuisé."""
-        if self.store.claimable_count(self.clock()) > 0:
+        if self.store.has_claimable(self.clock()):
             return True
         return self._last_proposed >= max(1, self.s.exhausted_min_new)
 
