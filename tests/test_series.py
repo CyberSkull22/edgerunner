@@ -232,7 +232,7 @@ def test_pipeline_uses_signal_series_as_features_only(tmp_path):
     ]
     cfg = load_config(overrides={
         "settings": {"data_dir": str(tmp_path / "d"), "seed": 3, "hypotheses_per_cycle": 300,
-                     "min_bars": 500, "retry_base_delay": 0.0, "claim_chunk": 50, "eval_batch": 1000},
+                     "min_bars": 500, "retry_base_delay": 0.0, "claim_chunk": 50, "eval_batch": 1000, "explore": True},
         "sources": {"synthetic": {}}, "universe": uni})
     p = Pipeline(cfg, sources={"synthetic": SyntheticSource(end="2024-12-31", n_max=3000)}, sleep=lambda s: None)
     try:

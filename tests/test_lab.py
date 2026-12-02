@@ -19,7 +19,7 @@ TRADE = ["MOM_A", "MOM_B", "RW_A", "RW_B", "MR_A"]
 def _cfg(tmp_path, sub, universe=None, baskets=None, **settings):
     base = {"data_dir": str(tmp_path / sub), "seed": 5, "hypotheses_per_cycle": 200, "min_bars": 500,
             "retry_base_delay": 0.0, "claim_chunk": 10, "eval_batch": 1000, "workers": 1,
-            "power_refresh_hours": 0}
+            "power_refresh_hours": 0, "explore": True}
     base.update(settings)
     uni = universe or [{"group": "g", "source": "synthetic", "asset_class": "equity_etf", "timeframes": ["1d"],
                         "symbols": TRADE}]

@@ -33,12 +33,37 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
+from .backtest import run_backtest
 from .collector import TF_DELTA
 from .evaluation import alpha_tstat, ann_return, ann_sharpe, mean_tstat, newey_west_lags
 from .paper import closed_bars
+from .signals import FAMILIES, POOLED, _member_frame, generate_signal
 
 StopFn = Callable[[], bool]
 FINAL = ("confirmed", "expired")
+
+
+def eb_shrink(sharpes, years) -> dict:
+    """Shrinkage empirique (James-Stein / Bayes empirique) des Sharpe annuels d'une même famille
+    sur plusieurs actifs, vers leur moyenne. Erreur standard d'un Sharpe annuel ≈ 1/√années.
+    tau² = dispersion VRAIE entre actifs = variance observée - bruit moyen (bornée à 0) : si la
+    dispersion n'excède pas le bruit, tous les actifs sont ramenés à la moyenne de la famille.
+    Informatif : les actifs sont corrélés, la moyenne n'est donc pas un test (c'est le rôle du
+    portefeuille groupé, testé une seule fois)."""
+    s = np.asarray(sharpes, float)
+    y = np.asarray(years, float)
+    ok = np.isfinite(s) & (y > 0)
+    s, y = s[ok], y[ok]
+    if len(s) == 0:
+        return {"n": 0, "mu": None, "tau": None, "shrink": None, "raw": [], "shrunk": []}
+    se2 = 1.0 / y
+    w = 1.0 / se2
+    mu = float(np.sum(w * s) / np.sum(w))
+    tau2 = max(0.0, float(np.var(s, ddof=1)) - float(np.mean(se2))) if len(s) > 1 else 0.0
+    b = tau2 / (tau2 + se2)
+    shrunk = mu + b * (s - mu)
+    return {"n": int(len(s)), "mu": mu, "tau": math.sqrt(tau2), "shrink": float(1.0 - np.mean(b)),
+            "raw": [float(v) for v in s], "shrunk": [float(v) for v in shrunk]}
 
 
 def _never() -> bool:
@@ -135,20 +160,40 @@ def forward_verdict(r: np.ndarray, min_bars: int, max_bars: int, z: float, holdi
     return out
 
 
-def portfolio_returns(members: dict[str, tuple[pd.Series, pd.Timestamp]]) -> pd.Series:
-    """Portefeuille équipondéré : à chaque date, capital réparti entre les hypothèses dont le
-    forward a commencé (date > gel). Un marché fermé ce jour-là compte pour 0, pas pour absent."""
-    cols = {k: s for k, (s, _) in members.items() if len(s)}
+def window_portfolio(members: dict[str, tuple[pd.Series, pd.Timestamp | None, pd.Timestamp | None]]) -> pd.Series:
+    """Portefeuille équipondéré : à chaque date, capital réparti entre les membres dont la fenêtre
+    [début, fin] contient la date. Un marché fermé ce jour-là compte pour 0, pas pour absent."""
+    cols = {k: s for k, (s, _, _) in members.items() if len(s)}
     if not cols:
         return pd.Series(dtype=float)
     df = pd.concat(cols, axis=1).sort_index()
-    for k, (_, frozen) in members.items():
-        if k in df:
-            started = df.index > frozen
-            df.loc[started, k] = df.loc[started, k].fillna(0.0)
+    for k, (_, start, end) in members.items():
+        if k not in df:
+            continue
+        inside = np.ones(len(df), bool)
+        if start is not None:
+            inside &= np.asarray(df.index >= start)
+        if end is not None:
+            inside &= np.asarray(df.index <= end)
+        col = df[k].copy()
+        col[inside] = col[inside].fillna(0.0)
+        col[~inside] = np.nan
+        df[k] = col
     n = df.notna().sum(axis=1)
-    out = df.fillna(0.0).sum(axis=1) / n.replace(0, np.nan)
-    return out[n > 0]
+    out = (df.fillna(0.0).sum(axis=1) / n.replace(0, np.nan))[n > 0]
+    # Calendrier en jours ouvrés : les rendements du week-end (crypto) sont composés dans le jour
+    # ouvré suivant. Sinon le portefeuille aurait ~365 barres par an, et Sharpe annualisé (252),
+    # durée et checkpoints seraient faux dès qu'un membre cote 7 j / 7.
+    idx = out.index
+    wd = np.asarray(idx.weekday)
+    day = idx.normalize() + pd.to_timedelta(np.where(wd >= 5, 7 - wd, 0), unit="D")
+    return (1.0 + out).groupby(day).prod() - 1.0
+
+
+def portfolio_returns(members: dict[str, tuple[pd.Series, pd.Timestamp]]) -> pd.Series:
+    """Portefeuille forward : chaque membre compte à partir du lendemain de son gel (date > gel)."""
+    return window_portfolio({k: (s, frozen + pd.Timedelta(microseconds=1), None)
+                             for k, (s, frozen) in members.items()})
 
 
 class PreregStage:
@@ -175,7 +220,7 @@ class PreregStage:
         self.store.set_kv("prereg_meta", {
             "m": m, "alpha_hist": cfg.alpha_hist, "alpha_fwd": cfg.alpha_fwd, "n_looks": n_looks,
             "fwd_min_bars": cfg.fwd_min_bars, "fwd_max_bars": cfg.fwd_max_bars, "z_ind": z_ind, "z_pf": z_pf,
-            "z_hist": z_bonferroni(cfg.alpha_hist, m), "min_hist_bars": cfg.min_hist_bars})
+            "z_hist": z_bonferroni(cfg.alpha_hist, m + 1), "min_hist_bars": cfg.min_hist_bars})
 
         todo = []
         for row in self.store.prereg_rows("active"):
@@ -192,6 +237,9 @@ class PreregStage:
             return stats_
 
         members: dict[str, tuple[pd.Series, pd.Timestamp]] = {}
+        need_hist_pf = self.store.get_kv("prereg_portfolio_hist") is None
+        hist_members: dict[str, tuple[pd.Series, pd.Timestamp, pd.Timestamp]] = {}
+        holdings: list[float] = []
         for row, last in todo:
             if should_stop():
                 return stats_
@@ -212,11 +260,19 @@ class PreregStage:
                                          last_bar=last.isoformat(), fwd_status="watching", checked_at=now, **h)
                 row.update(h, frozen_end=last.isoformat(), fwd_status="watching")
                 stats_["registered"] += 1
+                if row["family"] == POOLED:
+                    self._pooled_shrinkage(row, ds, last)
                 t = h["hist_t"] or 0.0
                 self.store.log_event("info", "prereg", f"Pré-enregistrée gelée : {row['name']} au {last.date()} — "
                                                        f"historique {h['hist_years']:.1f} ans, t={t:.2f}, "
                                                        f"Sharpe={h['hist_sharpe'] or 0:.2f}")
             frozen = pd.Timestamp(row["frozen_end"])
+            if need_hist_pf:  # historique de la stratégie (couverte du bêta pour un test alpha)
+                hr, hpos, hev, ha, hidx = _active_slice(bt, frozen)
+                if len(hr):
+                    hr = hr - float(row.get("hist_beta") or 0.0) * ha
+                    hist_members[row["name"]] = (pd.Series(hr, hidx), hidx[0], frozen)
+                    holdings.append(_holding(hpos, hev))
             ret = bt.returns
             seg = (ret.index > frozen) & (ret.index <= last)
             r = ret[seg]
@@ -243,7 +299,56 @@ class PreregStage:
                                                                f"{v['checkpoint'] * cfg.fwd_min_bars} barres forward")
             self.store.update_prereg(row["id"], **fields)
         self._prereg_portfolio(members, pf_prev, m, n_looks, z_pf, now)
+        active = self.store.prereg_rows("active")
+        all_frozen = bool(active) and all(r["frozen_end"] is not None for r in active)
+        if need_hist_pf and all_frozen and len(hist_members) == len(active):
+            self._prereg_portfolio_hist(hist_members, holdings, now)
         return stats_
+
+    def _pooled_shrinkage(self, row: dict, ds, frozen: pd.Timestamp) -> None:
+        """Famille groupée : Sharpe historique de la famille de base sur CHAQUE membre (barres <=
+        gel, mêmes coûts et exécution), puis shrinkage empirique vers la moyenne de la famille."""
+        base = row["params"]["base"]
+        sub = {k: v for k, v in row["params"].items() if k != "base"}
+        nxt = self.s.execution == "next_open" and not FAMILIES[base].calendar
+        names, srs, yrs = [], [], []
+        for k in ds.closes.columns:
+            m = _member_frame(ds, k)
+            if len(m) < 50:
+                continue
+            cls = ds.classes.get(k, "default")
+            bt = run_backtest(m["close"], generate_signal(base, m, sub), self.s.cost_for(cls),
+                              open_=m["open"] if nxt else None, short_cost_annual_bps=self.s.short_cost_for(cls),
+                              ppy=ds.ppy)
+            r, *_ = _active_slice(bt, frozen)
+            if len(r) < 50:
+                continue
+            names.append(k)
+            srs.append(ann_sharpe(r, ds.ppy))
+            yrs.append(len(r) / ds.ppy)
+        res = eb_shrink(srs, yrs)
+        res["members"] = names
+        allres = self.store.get_kv("prereg_shrinkage") or {}
+        allres[row["name"]] = res
+        self.store.set_kv("prereg_shrinkage", allres)
+
+    def _prereg_portfolio_hist(self, members: dict, holdings: list[float], now: float) -> None:
+        """Test historique du portefeuille équipondéré de toutes les hypothèses actives, une seule
+        fois (dès qu'elles sont toutes gelées), chaque membre jusqu'à son propre gel. C'est un test
+        de plus dans la famille de Holm (m + 1), prévu d'avance : la diversification entre primes
+        peu corrélées donne au portefeuille un Sharpe supérieur à celui de chaque membre."""
+        pr = window_portfolio(members)
+        x = pr.to_numpy()
+        if len(x) < 20:
+            return
+        t = mean_tstat(x, newey_west_lags(len(x), float(np.mean(holdings)) if holdings else 1.0))
+        out = {"members": sorted(members), "bars": int(len(x)), "start": pr.index[0].isoformat(),
+               "end": pr.index[-1].isoformat(), "years": len(x) / 252.0, "sharpe": ann_sharpe(x, 252.0),
+               "ann_return": ann_return(x, 252.0), "t": float(t), "p": float(1.0 - stats.norm.cdf(t)),
+               "computed_at": now}
+        self.store.set_kv("prereg_portfolio_hist", out)
+        self.store.log_event("info", "prereg", f"Portefeuille pré-enregistré, historique ({len(members)} membres, "
+                                               f"{out['years']:.1f} ans) : Sharpe={out['sharpe']:.2f} t={t:.2f}")
 
     def _prereg_portfolio(self, members, prev: dict, m: int, n_looks: int, z: float, now: float) -> None:
         cfg = self.s.prereg
@@ -272,21 +377,28 @@ def prereg_report(store) -> dict:
     rows = store.prereg_rows()
     m = max(store.prereg_declared(), 1)
     alpha = float(meta.get("alpha_hist", 0.05))
-    rej = holm([r["hist_p"] for r in rows], m, alpha)
-    z_hist = z_bonferroni(alpha, m)
+    pf_hist = store.get_kv("prereg_portfolio_hist")
+    # famille de Holm : toutes les hypothèses jamais déclarées + le test du portefeuille (prévu d'avance)
+    rej = holm([r["hist_p"] for r in rows] + [pf_hist["p"] if pf_hist else None], m + 1, alpha)
+    if pf_hist:
+        pf_hist = {**pf_hist, "verdict": "supported" if rej[-1] else "not_supported"}
+    rej = rej[:-1]
+    z_hist = z_bonferroni(alpha, m + 1)
     out = []
     for r, ok in zip(rows, rej):
         verdict = "waiting" if r["frozen_end"] is None else ("supported" if ok else "not_supported")
         out.append({**r, "hist_verdict": verdict, "hist_detectable_sharpe": detectable_sharpe(z_hist, r.get("hist_years"))})
     years_fwd = float(meta.get("fwd_max_bars", 1260)) / 252.0
     return {
-        "meta": meta, "declared": m,
+        "meta": meta, "declared": m, "holm_m": m + 1,
         "counts": {"active": sum(r["status"] == "active" for r in rows),
                    "registered": sum(r["frozen_end"] is not None for r in rows),
                    "supported": sum(r["hist_verdict"] == "supported" for r in out),
                    "confirmed": sum(r["fwd_status"] == "confirmed" for r in rows)},
         "hypotheses": out,
         "portfolio": store.get_kv("prereg_portfolio"),
+        "portfolio_hist": pf_hist,
+        "shrinkage": store.get_kv("prereg_shrinkage") or {},
         "fwd_detectable_sharpe": {
             "individual": detectable_sharpe(float(meta["z_ind"]), years_fwd) if "z_ind" in meta else None,
             "portfolio": detectable_sharpe(float(meta["z_pf"]), years_fwd) if "z_pf" in meta else None},

@@ -51,7 +51,7 @@ def make_config(tmp_path):
         base = {
             "data_dir": str(tmp_path / "data"), "seed": 7, "hypotheses_per_cycle": 120,
             "retry_base_delay": 0.0, "fetch_retries": 2, "min_bars": 500, "idle_sleep_seconds": 0.01,
-            "claim_chunk": 10, "eval_batch": 1000, "workers": 1, "power_refresh_hours": 0,
+            "claim_chunk": 10, "eval_batch": 1000, "workers": 1, "power_refresh_hours": 0, "explore": True,
         }
         base.update(settings)
         uni = [{"source": "synthetic", "asset_class": "equity", "timeframes": list(timeframes),

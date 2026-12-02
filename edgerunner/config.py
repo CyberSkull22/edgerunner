@@ -93,6 +93,11 @@ class WatchlistSettings:
     min_bars: int = 120             # barres forward avant tout verdict
     max_bars: int = 750             # au-delà sans confirmation : 'expired'
     alpha: float = 0.05             # risque global de fausse confirmation (Bonferroni)
+    # a priori minimal d'un quasi-edge pour entrer (strong / medium / weak) : un candidat sans
+    # raison économique d'exister prend du α à tous les autres. Validés et probations : toujours.
+    min_prior: str = "medium"
+    # Bonferroni pondéré : α_i ∝ poids a priori de la famille (`priors`), somme toujours = α
+    prior_weighted: bool = True
 
 
 @dataclass
@@ -116,6 +121,9 @@ class Settings:
     seed: int | None = None
     refresh_hours: dict[str, float] = field(default_factory=lambda: {"1d": 12, "4h": 2, "1h": 1})
     overlap_bars: int = 5
+    # Recherche exploratoire (tirage aveugle d'hypothèses). Coupée : collecte, revalidation, watchlist,
+    # piste pré-enregistrée et paper continuent ; la file en attente est vidée normalement.
+    explore: bool = True
     hypotheses_per_cycle: int = 400
     max_pending: int = 2000
     eval_batch: int = 1000
@@ -255,6 +263,8 @@ def _build_settings(raw: dict) -> Settings:
         raise ConfigError("thresholds.fdr_q doit être dans ]0, 1[")
     if any(float(v) <= 0 for v in s.priors.values()):
         raise ConfigError("priors : poids strictement positifs")
+    if s.watchlist.min_prior not in s.priors:
+        raise ConfigError(f"watchlist.min_prior doit être l'une de {sorted(s.priors)}")
     return s
 
 
@@ -284,7 +294,7 @@ def _resolve_preregistered(raw: list) -> list[dict]:
     """Section `preregistered` -> [{name, asset_key, family, params, test, rationale}].
     Famille et paramètres sont vérifiés ici ; l'actif ne l'est pas (une config de test peut
     remplacer l'univers) : une hypothèse dont l'actif n'existe pas attend simplement ses données."""
-    from .signals import FAMILIES  # import tardif : signals n'a pas besoin de la config
+    from .signals import FAMILIES, POOLED, pooled_spec_error  # import tardif : signals n'a pas besoin de la config
 
     out, names = [], set()
     for h in raw or []:
@@ -295,22 +305,29 @@ def _resolve_preregistered(raw: list) -> list[dict]:
         if name in names:
             raise ConfigError(f"Hypothèse pré-enregistrée en double: {name}")
         names.add(name)
-        fam = FAMILIES.get(h["family"])
-        if fam is None:
-            raise ConfigError(f"{name} : famille inconnue {h['family']!r}")
         params = dict(h["params"] or {})
-        missing = set(fam.grid) - set(params)
-        if missing or not fam.valid(params):
-            raise ConfigError(f"{name} : paramètres invalides pour {fam.name} (manquants: {sorted(missing)})")
-        if fam.needs_leader:
-            raise ConfigError(f"{name} : familles à leader non prises en charge")
         asset = str(h["asset"])
-        if fam.basket != asset.startswith("basket:"):
-            raise ConfigError(f"{name} : {fam.name} exige un {'panier' if fam.basket else 'actif'}, pas {asset}")
+        if h["family"] == POOLED:  # famille mono-actif appliquée à tout un panier
+            err = pooled_spec_error(params)
+            if err:
+                raise ConfigError(f"{name} : {err}")
+            family, basket = POOLED, True
+        else:
+            fam = FAMILIES.get(h["family"])
+            if fam is None:
+                raise ConfigError(f"{name} : famille inconnue {h['family']!r}")
+            missing = set(fam.grid) - set(params)
+            if missing or not fam.valid(params):
+                raise ConfigError(f"{name} : paramètres invalides pour {fam.name} (manquants: {sorted(missing)})")
+            if fam.needs_leader:
+                raise ConfigError(f"{name} : familles à leader non prises en charge")
+            family, basket = fam.name, fam.basket
+        if basket != asset.startswith("basket:"):
+            raise ConfigError(f"{name} : {family} exige un {'panier' if basket else 'actif'}, pas {asset}")
         test = h.get("test", "mean")
         if test not in PREREG_TESTS:
             raise ConfigError(f"{name} : test {test!r} inconnu (valides: {PREREG_TESTS})")
-        out.append({"name": name, "asset_key": asset, "family": fam.name, "params": params, "test": test,
+        out.append({"name": name, "asset_key": asset, "family": family, "params": params, "test": test,
                     "rationale": str(h.get("rationale") or "")})
     return out
 

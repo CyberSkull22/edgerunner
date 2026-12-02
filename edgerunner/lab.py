@@ -67,8 +67,14 @@ def power_analysis(t_is: int, n_eff: float, n_cells: int, weights: dict[str, flo
             "n_sims": n_sims, "rows": rows, "min_detectable_sharpe": min_det}
 
 
-def lab_portfolio(rows: list[dict], ppy: float = 252.0, max_points: int = 400) -> dict:
-    """Portefeuille équipondéré des portefeuilles paper actifs chaque jour (rendements journalisés)."""
+# En dessous, un Sharpe annualisé n'a aucun sens (6 jours à -0,5 % donnaient « Sharpe -16 »)
+MIN_SHARPE_DAYS = 40
+
+
+def lab_portfolio(rows: list[dict], ppy: float = 252.0, max_points: int = 400,
+                  min_days: int = MIN_SHARPE_DAYS) -> dict:
+    """Portefeuille équipondéré des portefeuilles paper actifs chaque jour (rendements journalisés).
+    Le Sharpe n'est donné qu'à partir de `min_days` jours."""
     if not rows:
         return {"n_books": 0, "n_days": 0}
     df = pd.DataFrame(rows)
@@ -84,7 +90,8 @@ def lab_portfolio(rows: list[dict], ppy: float = 252.0, max_points: int = 400) -
         "n_days": int(len(r)),
         "start": port.index[0].isoformat(),
         "total_return": float(eq[-1] - 1),
-        "sharpe": float(np.mean(r) / sd * math.sqrt(ppy)) if sd > 1e-12 and len(r) > 5 else None,
+        "sharpe": float(np.mean(r) / sd * math.sqrt(ppy)) if sd > 1e-12 and len(r) >= min_days else None,
+        "min_days": int(min_days),
         "max_dd": max_drawdown(r),
         "curve": {"t": [t.isoformat() for t in port.index[::step]], "equity": [round(float(x), 5) for x in eq[::step]]},
     }

@@ -225,7 +225,8 @@ def cmd_lab(args) -> int:
               f"{pc['confirmed']} confirmées forward (`edgerunner prereg`)")
     pf = rep["portfolio"]
     if pf.get("n_days"):
-        sr = f"{pf['sharpe']:.2f}" if pf.get("sharpe") is not None else "—"
+        sr = (f"{pf['sharpe']:.2f}" if pf.get("sharpe") is not None
+              else f"— (< {pf.get('min_days', 40)} jours)")
         print(f"\nPortefeuille paper du labo : {pf['n_books']} portefeuilles, {pf['n_days']} jours, "
               f"rendement {pf['total_return']:+.2%}, Sharpe {sr}, max DD {pf['max_dd']:.1%}")
     return 0
@@ -257,8 +258,8 @@ def cmd_prereg(args) -> int:
         print(json.dumps(rep, indent=2, default=str, ensure_ascii=False))
         return 0
     meta, c = rep["meta"], rep["counts"]
-    print(f"Hypothèses pré-enregistrées : {rep['declared']} déclarées (m de la correction), {c['active']} actives, "
-          f"{c['registered']} gelées")
+    print(f"Hypothèses pré-enregistrées : {rep['declared']} déclarées (+ le portefeuille : m = {rep['holm_m']} "
+          f"pour Holm), {c['active']} actives, {c['registered']} gelées")
     if meta:
         print(f"Historique : Holm à {meta['alpha_hist']:.0%} (1er seuil z={meta['z_hist']:.2f})   "
               f"Forward : checkpoints tous les {meta['fwd_min_bars']} barres, {meta['n_looks']} regards, "
@@ -272,9 +273,21 @@ def cmd_prereg(args) -> int:
               f"{_fmt(r.get('hist_t')):>6} {_fmt(r.get('hist_detectable_sharpe')):>5}  {r['hist_verdict']:<13} "
               f"{r['fwd_bars']:>5} {_fmt(r.get('fwd_sharpe')):>6} {_fmt(r.get('fwd_t')):>6}  {r['fwd_status']}")
     print("  S50 = Sharpe annuel net détecté une fois sur deux par le test historique")
+    for name, sh in (rep.get("shrinkage") or {}).items():
+        if not sh.get("n"):
+            continue
+        best = sorted(zip(sh["members"], sh["shrunk"], sh["raw"]), key=lambda x: -x[1])[:3]
+        print(f"\n{name} (famille groupée, {sh['n']} actifs) : Sharpe moyen {sh['mu']:.2f}, dispersion vraie "
+              f"{sh['tau']:.2f}, shrinkage {sh['shrink']:.0%}")
+        print("  meilleurs après shrinkage : " + ", ".join(
+            f"{k.split(':')[1]} {s:.2f} (brut {r:.2f})" for k, s, r in best))
+    ph = rep.get("portfolio_hist")
+    if ph:
+        print(f"\nPortefeuille équipondéré, historique : {len(ph['members'])} membres, {ph['years']:.1f} ans, "
+              f"Sharpe {ph['sharpe']:.2f}, t {ph['t']:.2f}, p {ph['p']:.4f} -> {ph['verdict']}")
     pf = rep.get("portfolio")
     if pf:
-        print(f"\nPortefeuille équipondéré : {pf['members']} hypothèses, {pf['bars']} barres forward, "
+        print(f"Portefeuille équipondéré, forward : {pf['members']} hypothèses, {pf['bars']} barres, "
               f"rendement {pf['total_return']:+.2%}, Sharpe {_fmt(pf.get('sharpe'))}, "
               f"t {_fmt(pf.get('t'))} (exigé {pf['z_required']:.2f}) -> {pf['status']}")
     fd = rep["fwd_detectable_sharpe"]

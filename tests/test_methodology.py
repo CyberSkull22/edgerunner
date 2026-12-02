@@ -177,7 +177,7 @@ def _cfg(make_config, tmp_path, sub, **kw):
     from edgerunner.config import load_config
     base = {"data_dir": str(tmp_path / sub), "seed": 3, "hypotheses_per_cycle": 150, "min_bars": 500,
             "retry_base_delay": 0.0, "claim_chunk": 10, "eval_batch": 1000, "workers": 1,
-            "power_refresh_hours": 0}
+            "power_refresh_hours": 0, "explore": True}
     base.update(kw.pop("settings", {}))
     return load_config(overrides={"settings": base, "sources": {"synthetic": {}},
                                   "universe": kw.pop("universe")})

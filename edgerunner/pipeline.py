@@ -576,7 +576,9 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
         self.heartbeat("research")
         pending = self.store.hypothesis_counts().get("pending", 0)
         inserted = 0
-        if pending < self.s.max_pending:
+        if not self.s.explore:
+            out["research"] = {"proposed": 0, "pending_before": pending, "explore": False}
+        elif pending < self.s.max_pending:
             specs = {a.key: a for a in self.config.assets}
             leaders = self.store.eligible_assets(min(self.s.min_bars, SIGNAL_MIN_BARS), keys=list(specs))
             for row in leaders:  # rôle / type / cibles autorisées viennent de la config courante
@@ -641,7 +643,7 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
         """Attente entre deux cycles sans travail : longue quand l'espace de recherche est épuisé
         (il ne reste que collecte, revalidation, watchlist et paper, au rythme des données)."""
         ex = self.store.get_kv("space_exhausted")
-        return float(self.s.exhausted_sleep_seconds if ex else self.s.idle_sleep_seconds)
+        return float(self.s.exhausted_sleep_seconds if ex or not self.s.explore else self.s.idle_sleep_seconds)
 
     def has_more_work(self) -> bool:
         """Vrai s'il faut enchaîner un cycle tout de suite :

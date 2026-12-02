@@ -512,3 +512,53 @@ def uses_close_execution(family: str, params: dict) -> bool:
     calendaire SANS overlay dépendant des prix."""
     fam = FAMILIES[family]
     return fam.calendar and params.get("filter") is None and params.get("sizing") is None
+
+
+# ------------------------------------------------------------ familles groupées (pooling)
+# Une famille MONO-ACTIF appliquée à tous les membres d'un panier, à poids égaux : on teste
+# « la famille marche-t-elle en moyenne sur ces actifs ? » en UN seul test, au lieu d'un test par
+# cellule (actif × famille). Réservée à la piste pré-enregistrée : elle n'est pas dans FAMILIES,
+# donc ni la recherche exploratoire, ni le FDR global, ni le golden master ne la voient.
+POOLED = "xs_pooled"
+# familles qui n'utilisent que close / open (le panier ne garde pas les plus hauts / plus bas)
+POOLABLE = ("tsmom", "sma_cross", "zscore_reversion", "rsi_reversion", "short_term_reversal",
+            "day_of_week", "turn_of_month", "month_of_year", "vol_regime", "trend_low_vol")
+
+
+def pooled_spec_error(params: dict) -> str | None:
+    """None si `params` = {"base": famille, **paramètres de la famille} est valide."""
+    base = params.get("base")
+    if base not in POOLABLE:
+        return f"base doit être l'une de {POOLABLE}"
+    fam = FAMILIES[base]
+    sub = {k: v for k, v in params.items() if k != "base"}
+    missing = set(fam.grid) - set(sub)
+    if missing:
+        return f"paramètres manquants pour {base}: {sorted(missing)}"
+    if not fam.valid(sub):
+        return f"paramètres invalides pour {base}"
+    return None
+
+
+def _member_frame(ds, key: str) -> pd.DataFrame:
+    c = ds.closes[key].dropna()
+    o = ds.opens[key].reindex(c.index).fillna(c)
+    return pd.DataFrame({"open": o, "close": c, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                         "ret": c.pct_change(fill_method=None).fillna(0.0)})
+
+
+def pooled_weights(ds, params: dict) -> pd.DataFrame:
+    """Poids d'une famille groupée : signal de la famille de base sur chaque membre (sur ses
+    seules dates de cotation), divisé par le nombre de membres cotés ce jour-là."""
+    err = pooled_spec_error(params)
+    if err:
+        raise ValueError(f"{POOLED}: {err}")
+    sub = {k: v for k, v in params.items() if k != "base"}
+    sigs = {}
+    for k in ds.closes.columns:
+        m = _member_frame(ds, k)
+        if len(m) > 1:
+            sigs[k] = generate_signal(params["base"], m, sub).reindex(ds.closes.index)
+    sig = pd.DataFrame(sigs, index=ds.closes.index).reindex(columns=ds.closes.columns)
+    n = ds.closes.notna().sum(axis=1).replace(0, np.nan)
+    return sig.div(n, axis=0).where(ds.closes.notna()).fillna(0.0).clip(-1.0, 1.0)

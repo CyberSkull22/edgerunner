@@ -365,14 +365,16 @@ def mean_tstat(r: np.ndarray, lags: int | None = None) -> float:
     return float(r.mean() / math.sqrt(max(s, 1e-30) / n))
 
 
-def watch_threshold(n_watched: int, n_looks: int, alpha: float) -> float:
+def watch_threshold(n_watched: float, n_looks: int, alpha: float) -> float:
     """z unilatéral exigé d'un candidat : Bonferroni sur tous les candidats jamais suivis ET
-    sur les regards successifs (checkpoints) : P(au moins une fausse confirmation) <= alpha."""
-    m = max(int(n_watched), 1) * max(int(n_looks), 1)
+    sur les regards successifs (checkpoints) : P(au moins une fausse confirmation) <= alpha.
+    Bonferroni pondéré : `n_watched` = W / w_i (poids total / poids du candidat) ; la somme des
+    α_i = α·w_i/W vaut toujours α. Poids égaux : on retrouve le nombre de candidats."""
+    m = max(float(n_watched), 1.0) * max(int(n_looks), 1)
     return float(stats.norm.ppf(1.0 - alpha / m))
 
 
-def watch_verdict(fwd_returns: np.ndarray, n_watched: int, min_bars: int, max_bars: int,
+def watch_verdict(fwd_returns: np.ndarray, n_watched: float, min_bars: int, max_bars: int,
                   alpha: float, holding: float = 1.0) -> dict:
     """Juge un candidat de la watchlist sur ses rendements FORWARD (postérieurs au gel).
 

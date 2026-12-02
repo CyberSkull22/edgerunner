@@ -133,12 +133,14 @@ class ForwardStore:
         return out
 
     # ------------------------------------------------------- watchlist forward-only
-    def watch_candidates(self, min_dsr: float, limit: int) -> list[dict]:
+    def watch_candidates(self, min_dsr: float, limit: int, families: set[str] | None = None) -> list[dict]:
         """Quasi-edges pas encore suivis : recalés (critères IS ou OOS) mais DSR >= min_dsr.
 
         Un seul candidat par cellule (actif × famille), le meilleur DSR, et aucun dans une
         cellule déjà en suivi : les variantes d'une même cellule sont quasiment le même pari,
-        elles prendraient des places et gonfleraient le seuil Bonferroni pour rien."""
+        elles prendraient des places et gonfleraient le seuil Bonferroni pour rien.
+        `families` (si donné) restreint les quasi-edges (pas les validés / probations) à ces
+        familles : un candidat sans a priori économique coûte du α à tous les autres."""
         if limit <= 0:
             return []
         busy = {(r[0], r[1]) for r in self.conn.execute(
@@ -168,7 +170,7 @@ class ForwardStore:
                 "ORDER BY r.dsr DESC, r.hyp_id LIMIT ? OFFSET ?", (min_dsr, batch, offset))
             for r in rows:
                 cell = (r["asset_key"], r["family"])
-                if cell in busy:
+                if cell in busy or (families is not None and r["family"] not in families):
                     continue
                 m = json.loads(r.pop("metrics") or "{}")
                 if (m.get("checks") or {}).get("drawdown", True):
@@ -218,6 +220,11 @@ class ForwardStore:
         if status:
             return int(self.conn.execute("SELECT COUNT(*) FROM watchlist WHERE status=?", (status,)).fetchone()[0])
         return int(self.conn.execute("SELECT COUNT(*) FROM watchlist WHERE status<>'pruned'").fetchone()[0])
+
+    def watch_family_counts(self) -> dict[str, int]:
+        """Candidats comptés dans le Bonferroni (hors doublons écartés), par famille."""
+        return {r[0]: int(r[1]) for r in self.conn.execute(
+            "SELECT family, COUNT(*) FROM watchlist WHERE status<>'pruned' GROUP BY family")}
 
     def watch_counts(self) -> dict[str, int]:
         return {r[0]: int(r[1]) for r in self.conn.execute("SELECT status, COUNT(*) FROM watchlist GROUP BY status")}

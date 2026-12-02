@@ -13,7 +13,7 @@ from .backtest import BacktestResult, run_backtest
 from .config import Settings
 from .evaluation import effective_trials, evaluate
 from .processing import Dataset
-from .signals import FAMILIES, basket_weights, generate_signal, uses_close_execution
+from .signals import FAMILIES, POOLED, basket_weights, generate_signal, pooled_weights, uses_close_execution
 from .xsection import backtest_weights
 
 # Champs de `metrics` conservés pour un résultat non retenu : seulement ce que relisent la
@@ -24,8 +24,9 @@ _KEEP_FULL = {"validated", "probation", "rejected_oos", "decayed"}
 
 
 def backtest_hypothesis(hyp: dict, ds: Dataset, leader_df, s: Settings, asset_class: str) -> BacktestResult:
-    if FAMILIES[hyp["family"]].basket:  # panier cross-section : coûts et carry par membre
-        w = basket_weights(hyp["family"], ds, hyp["params"])
+    if hyp["family"] == POOLED or FAMILIES[hyp["family"]].basket:  # panier : coûts et carry par membre
+        w = (pooled_weights(ds, hyp["params"]) if hyp["family"] == POOLED
+             else basket_weights(hyp["family"], ds, hyp["params"]))
         return backtest_weights(ds, w, s.cost_for, s.short_cost_for, execution_open=s.execution == "next_open")
     sig = generate_signal(hyp["family"], ds.df, hyp["params"], leader=leader_df)
     open_ = None

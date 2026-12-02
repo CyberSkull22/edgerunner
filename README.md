@@ -216,9 +216,15 @@ La **watchlist** donne une seconde chance, honnête, aux quasi-edges (étape `wa
   barres postérieures comptent, et la sélection ne les a jamais vues ;
 - jugement uniquement aux checkpoints k·`min_bars` (k = 1…`max_bars`/`min_bars`), sur exactement
   les k·`min_bars` premières barres forward : le nombre de regards est fixé d'avance ;
-- `confirmed` si le t-stat Newey-West du rendement forward ≥ z exigé, avec un seuil **Bonferroni sur
-  (candidats jamais suivis × checkpoints)** : P(au moins une fausse confirmation) ≤ `alpha` ;
-  `failed` si le rendement forward est négatif à un checkpoint ; `expired` au dernier checkpoint
+- `confirmed` si le t-stat Newey-West du rendement forward ≥ z exigé, avec un seuil **Bonferroni
+  pondéré sur (candidats jamais suivis × checkpoints)** : chaque candidat reçoit α·w/W, où w est le
+  poids a priori de sa famille (`priors`) et W la somme des poids de tous les candidats comptés.
+  P(au moins une fausse confirmation) ≤ `alpha` reste garanti, mais le α va au momentum, au trend,
+  au carry et au low-vol (`watchlist.prior_weighted`) ;
+- les quasi-edges des familles sous `watchlist.min_prior` (par défaut : les familles « faibles »,
+  saisonnalités exotiques, retours à la moyenne) n'entrent plus : chacun coûtait du α à tous les
+  autres. Les edges validés et en probation entrent toujours ;
+- `failed` si le rendement forward est négatif à un checkpoint ; `expired` au dernier checkpoint
   sans confirmation. Un verdict final n'est jamais réécrit.
 
 `edgerunner watchlist`, onglet **Hors échantillon** du dashboard, API `/api/watchlist`. Comme le
@@ -239,7 +245,7 @@ priorité dans la watchlist : seul un t-stat forward au-dessus du seuil Bonferro
 postérieures au gel, les fait passer **confirmés**. C'est le verdict final du labo.
 
 **Portefeuille paper du labo** : moyenne équipondérée, jour par jour, de tous les portefeuilles
-paper actifs. Rien n'y est recalculé.
+paper actifs. Rien n'y est recalculé. Son Sharpe n'est affiché qu'à partir de 40 jours.
 
 **Fonctionnement autonome** :
 - *migration de méthodologie* : quand les règles d'évaluation changent (`METHODOLOGY` dans
@@ -250,7 +256,12 @@ paper actifs. Rien n'y est recalculé.
 - *espace épuisé* : quand un cycle trouve moins de `exhausted_min_new` hypothèses nouvelles, plus
   de tirages pendant `exhausted_recheck_hours` et le runner ne se réveille que toutes les
   `exhausted_sleep_seconds` (collecte, revalidation, watchlist, paper) ; tout nouvel actif ou
-  famille rouvre la recherche.
+  famille rouvre la recherche ;
+- *exploration coupée* (`explore: false`, **le défaut**) : plus aucun tirage d'hypothèses. La
+  recherche exploratoire ne détecte qu'un Sharpe ≈ 1,8 et chaque hypothèse de plus relève la
+  barre ; la découverte passe désormais par la piste pré-enregistrée. La file en attente est vidée,
+  et collecte, revalidation, watchlist, piste pré-enregistrée et paper continuent au rythme de
+  `exhausted_sleep_seconds`. `explore: true` relance la recherche (pour générer des idées).
 
 Dashboard : carte **Labo** (entonnoir, puissance, courbe du portefeuille paper), API `/api/lab`.
 
@@ -268,7 +279,8 @@ justification chacune) et chacune est **un seul test** :
 
 | Test | Données | Contrôle | Verdict |
 |---|---|---|---|
-| historique | barres ≤ gel, calculé une fois | Holm à `alpha_hist` (5 %) sur **toutes** les hypothèses jamais déclarées | `supported` |
+| historique | barres ≤ gel, calculé une fois | Holm à `alpha_hist` (5 %) sur **toutes** les hypothèses jamais déclarées + le portefeuille | `supported` |
+| historique portefeuille | moyenne équipondérée des hypothèses actives, chacune jusqu'à son gel ; calculé une fois, quand toutes sont gelées | un test de plus dans la même famille de Holm (m + 1) | `supported` |
 | forward individuel | barres > gel, checkpoints tous les `fwd_min_bars` (252) jusqu'à `fwd_max_bars` (1 260) | Bonferroni hypothèses × checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
 | forward portefeuille | moyenne équipondérée de toutes les hypothèses actives | Bonferroni sur les checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
 
@@ -289,6 +301,25 @@ justification chacune) et chacune est **un seul test** :
   Un `supported` historique est un indice fort, pas une preuve ; seul `confirmed` (forward) en est une.
 - Pas d'échec anticipé en forward : un edge de Sharpe 0,7 a une chance sur quatre d'être négatif
   après un an.
+- **Portefeuille** : des primes peu corrélées ont, ensemble, un Sharpe bien supérieur à celui de
+  chacune. Le portefeuille est donc testé à part, une seule fois, sur l'historique (m + 1) comme
+  en forward (moitié du α forward).
+
+### Familles groupées (`xs_pooled`) et shrinkage empirique
+
+Plutôt que de tester une famille mono-actif actif par actif (une cellule chacune, donc un DSR et une
+place dans le FDR), `xs_pooled` l'applique à **tous les membres d'un panier**, à poids égaux, et
+pose une seule question : *la famille marche-t-elle en moyenne sur ces actifs ?* Paramètres :
+`{base: <famille>, ...paramètres de la famille}`. Bases admises : familles qui n'utilisent que
+clôture et ouverture (`tsmom`, `sma_cross`, `turn_of_month`…). Elle n'est pas dans le catalogue de la
+recherche exploratoire : seule la piste pré-enregistrée l'utilise (ex. `tom_countries`, effet
+tournant du mois sur les pays).
+
+Au gel, la famille de base est aussi backtestée sur chaque membre, puis ses Sharpe sont ramenés vers
+leur moyenne par **shrinkage empirique** (Bayes empirique : variance vraie entre actifs = variance
+observée − bruit 1/années). Résultat dans `edgerunner prereg` : Sharpe moyen de la famille,
+dispersion vraie entre actifs, et meilleurs actifs après shrinkage. C'est informatif (les actifs
+sont corrélés) : le seul test est celui du portefeuille groupé.
 
 `edgerunner prereg` (`--refresh` exécute l'étape tout de suite), ligne dans `edgerunner lab` et
 `status`, API `/api/prereg`. Étape `prereg` du cycle, après la watchlist.
@@ -400,6 +431,7 @@ powershell -ExecutionPolicy Bypass -File scripts\run_forever.ps1 -Dashboard
 | `test_xsection.py` | Pour **chaque famille de panier × chaque jeu de paramètres** : poids bornés, exposition brute ≤ 1, **aucun look-ahead** ; membre classé seulement après sa création ; momentum relatif planté capté ; coûts ∝ turnover ; carry au prorata des jours calendaires ; `voltarget` ne gonfle pas les trades |
 | `test_lab.py` | paniers dans le pipeline (**parallèle = séquentiel**), carry FX, poids du FDR (moyenne 1), migration sans perte du suivi forward, mode espace épuisé, puissance monotone, portefeuille du labo, watchlist prioritaire pour les validés |
 | `test_prereg.py` | Holm ; test historique (chauffe exclue, alpha insensible au bêta, **barres postérieures au gel ignorées**) ; ≤ α de fausses confirmations forward malgré 5 regards ; portefeuille équipondéré ; config invalide refusée ; gel, forward, verdicts finaux jamais réécrits ; **hypothèse retirée toujours comptée** |
+| `test_prereg_axes.py` | portefeuille historique calculé une fois et compté dans Holm ; `xs_pooled` = moyenne des signaux des membres, **sans look-ahead** ; shrinkage empirique ; momentum planté retrouvé par membre ; Bonferroni pondéré (somme des α = α) ; filtre d'a priori de la watchlist ; exploration coupée mais étapes forward actives ; Sharpe du labo masqué sous 40 jours |
 | `test_regression.py` | **golden master** : toute modif qui change les chiffres échoue. Si voulu : `pytest tests/test_regression.py --update-golden` |
 
 La CI GitHub Actions lance la suite sur Ubuntu + Windows à chaque push.

@@ -23,14 +23,14 @@ SPECS = [
 ]
 
 
-def _cfg(tmp_path, specs=SPECS, **prereg):
+def _cfg(tmp_path, specs=SPECS, baskets=(), settings=None, **prereg):
     base = {"data_dir": str(tmp_path / "data"), "seed": 3, "hypotheses_per_cycle": 5, "min_bars": 500,
             "retry_base_delay": 0.0, "claim_chunk": 10, "eval_batch": 1000, "workers": 1,
-            "power_refresh_hours": 0, "prereg": prereg}
+            "power_refresh_hours": 0, "prereg": prereg, **(settings or {})}
     uni = [{"group": "g", "source": "synthetic", "asset_class": "equity_etf", "timeframes": ["1d"],
             "symbols": ["MOM_A", "RW_A", "RW_B"]}]
     return load_config(overrides={"settings": base, "sources": {"synthetic": {}}, "universe": uni,
-                                  "baskets": [], "preregistered": specs})
+                                  "baskets": list(baskets), "preregistered": specs})
 
 
 def _bt(r, pos=None, a=None):

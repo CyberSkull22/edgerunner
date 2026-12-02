@@ -14,6 +14,10 @@ settings:
   overlap_bars: 5                 # barres re-téléchargées pour corriger la dernière barre partielle
 
   # Recherche
+  # Exploration aveugle COUPÉE : avec ~2 000 cellules, elle ne détecte qu'un Sharpe net ≈ 1,8
+  # (cf. `edgerunner lab`) et chaque hypothèse de plus relève la barre. La découverte passe par la
+  # piste pré-enregistrée (`preregistered`). `true` pour relancer la recherche exploratoire.
+  explore: false
   hypotheses_per_cycle: 400
   max_pending: 2000               # backpressure : on ne génère plus au-delà
   eval_batch: 5000                # hypothèses évaluées max par cycle (gros lots : coût fixe du cycle amorti)
@@ -133,6 +137,8 @@ settings:
     min_bars: 120                 # un checkpoint toutes les 120 barres forward
     max_bars: 750                 # dernier checkpoint : sans confirmation -> 'expired'
     alpha: 0.05                   # risque global de fausse confirmation
+    min_prior: medium             # a priori minimal d'un quasi-edge (les familles 'weak' n'entrent plus)
+    prior_weighted: true          # Bonferroni pondéré : plus de α pour les familles à fort a priori
 
   # Piste confirmatoire pré-enregistrée (hypothèses : section `preregistered` en fin de fichier).
   # Pas de recherche -> pas de DSR ni de FDR sur ~2 000 cellules : un edge de Sharpe ~0,7 devient
@@ -453,3 +459,12 @@ preregistered:
     params: {window: 252, top: 0.34, mode: long_only, rebalance: 21}
     test: alpha
     rationale: "Anomalie low-vol / low-beta (Baker, Bradley & Wurgler 2011 ; Frazzini & Pedersen 2014)"
+  # Familles GROUPÉES (xs_pooled) : une famille mono-actif appliquée à tous les membres d'un panier,
+  # à poids égaux. Un seul test pour « la famille marche-t-elle sur ces actifs ? » ; le détail par
+  # actif est donné par un shrinkage empirique (`edgerunner prereg`), à titre informatif.
+  - name: tom_countries
+    asset: "basket:countries:1d"
+    family: xs_pooled
+    params: {base: turn_of_month, before: 1, after: 3}
+    test: alpha
+    rationale: "Effet tournant du mois, 35 pays (Lakonishok & Smidt 1988 ; McConnell & Xu 2008)"

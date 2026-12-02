@@ -431,7 +431,8 @@ async function loadLab(){
     ["Edges vivants / probation", int((f.registry || {}).alive || 0) + " / " + int((f.registry || {}).probation || 0)],
     ["Confirmés hors échantillon", (d.confirmed || []).length],
     ["Sharpe détectable (50 %)", pw ? Object.entries(pw.min_detectable_sharpe).map(([c, v]) => `${c} ${v == null ? ">3" : v.toFixed(2)}`).join(" · ") : "à calculer"],
-    ["Portefeuille paper", pf.n_days ? `${pf.n_books} livres · ${pf.n_days} j · ${(pf.total_return * 100).toFixed(2)} % · SR ${pf.sharpe == null ? "—" : pf.sharpe.toFixed(2)}` : "—"]];
+    ["Pré-enregistrées", d.prereg ? `${int(d.prereg.counts.supported)} soutenues · ${int(d.prereg.counts.confirmed)} confirmées / ${int(d.prereg.declared)} déclarées` : "—"],
+    ["Portefeuille paper", pf.n_days ? `${pf.n_books} livres · ${pf.n_days} j · ${(pf.total_return * 100).toFixed(2)} % · SR ${pf.sharpe == null ? `— (< ${pf.min_days || 40} j)` : pf.sharpe.toFixed(2)}` : "—"]];
   $("#lab-body").innerHTML = kv.map(([k, v]) => `<div class="k">${k}</div><div class="v">${v}</div>`).join("");
   if (pw) {
     const cats = Object.keys(pw.weights);

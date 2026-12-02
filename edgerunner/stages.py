@@ -77,10 +77,16 @@ class ForwardStages:
         if stats["pruned"]:
             self.store.log_event("info", "watch", f"Watchlist : {stats['pruned']} doublons de cellule écartés")
         free = cfg.max_size - self.store.watch_count("watching")
+        floor = self.s.prior_weight(cfg.min_prior)
+        allowed = {n for n, f in FAMILIES.items() if self.s.prior_weight(f.prior) >= floor}
         if free > 0:
-            cands = [c for c in self.store.watch_candidates(cfg.min_dsr, free * 2) if self._tradable(c["asset_key"])]
+            cands = [c for c in self.store.watch_candidates(cfg.min_dsr, free * 2, families=allowed)
+                     if self._tradable(c["asset_key"])]
             stats["added"] = self.store.add_watch(cands[:free], now)
-        n_watched = self.store.watch_count()
+        # Bonferroni pondéré par l'a priori : W = somme des poids de tous les candidats comptés
+        weight = (lambda fam: self.s.prior_weight(FAMILIES[fam].prior) if fam in FAMILIES else 1.0) \
+            if cfg.prior_weighted else (lambda fam: 1.0)
+        total_w = sum(n * weight(f) for f, n in self.store.watch_family_counts().items()) or 1.0
         for row in self.store.watchlist(status="watching", limit=cfg.max_size * 2):
             if should_stop():
                 break
@@ -108,7 +114,7 @@ class ForwardStages:
             fwd = bt.returns[mask].to_numpy()
             pos = np.abs(bt.positions[mask].to_numpy()) > 0
             holding = pos.sum() / max(int(bt.trade_events()[np.asarray(mask)].sum()), 1)
-            v = watch_verdict(fwd, n_watched, cfg.min_bars, cfg.max_bars, cfg.alpha, holding)
+            v = watch_verdict(fwd, total_w / weight(row["family"]), cfg.min_bars, cfg.max_bars, cfg.alpha, holding)
             seg = fwd[: v["checkpoint"] * cfg.min_bars]
             fsr = ann_sharpe(seg, ds.ppy) if len(seg) > 5 else None
             final = v["status"] != "watching"
