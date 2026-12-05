@@ -205,6 +205,23 @@ class ForwardStore:
                               "WHERE hyp_id=? AND status='watching'", [(now, h) for h in drop])
         return len(drop)
 
+    def unjudged_watch(self) -> list[dict]:
+        """Candidats en suivi jamais jugés (checkpoint 0), avec le verdict de leur hypothèse."""
+        return self._rows(
+            "SELECT w.hyp_id, w.asset_key, w.family, r.verdict FROM watchlist w "
+            "LEFT JOIN results r ON r.hyp_id=w.hyp_id WHERE w.status='watching' AND w.checkpoint=0")
+
+    def prune_watch(self, hyp_ids: Iterable[str], now: float) -> int:
+        """Écarte (statut 'pruned', hors compte Bonferroni) des candidats JAMAIS jugés. Réservé à
+        des règles qui ne regardent pas les barres forward (doublon, actif non tradable, a priori) :
+        aucun écarté n'ayant été jugé, les sortir du compte ne crée aucune fausse confirmation."""
+        ids = list(hyp_ids)
+        if ids:
+            with self.tx() as c:
+                c.executemany("UPDATE watchlist SET status='pruned', decided_at=? "
+                              "WHERE hyp_id=? AND status='watching' AND checkpoint=0", [(now, h) for h in ids])
+        return len(ids)
+
     def add_watch(self, rows: Iterable[dict], now: float) -> int:
         rows = list(rows)
         with self.tx() as c:

@@ -13,12 +13,14 @@ import time
 import traceback
 import zlib
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from concurrent.futures.process import BrokenProcessPool
 from typing import Callable
 
 import numpy as np
 
 from . import engine, xsection
+from .botfeed import BotFeedStage
 from .collector import Collector, build_sources
 from .config import Config
 from .evaluation import bh_cutoff, rescale_dsr, robust_trial_variance
@@ -50,7 +52,7 @@ def _never() -> bool:
     return False
 
 
-class Pipeline(ForwardStages, LabOps, PreregStage):
+class Pipeline(ForwardStages, LabOps, PreregStage, BotFeedStage):
     """Cycle de recherche. Étapes forward : stages.py ; opérations du labo : labops.py ;
     piste confirmatoire pré-enregistrée : prereg.py."""
 
@@ -63,7 +65,7 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
         self.sources = sources if sources is not None else build_sources(config.sources, self.s.history_start)
         self.collector = Collector(self.store, self.sources, self.s, clock=clock, sleep=sleep)
         self._cache_size = self.s.dataset_cache_size or (len(config.assets) + 16)
-        self.cache = DatasetCache(self.store, maxsize=self._cache_size, baskets=self.s.baskets)
+        self.cache = DatasetCache(self.store, maxsize=self._cache_size, baskets={**self.s.baskets, **self.s.research_baskets})
         self.rng = np.random.default_rng(self.s.seed)
         self.research = ResearchEngine(self.store, self.rng, exploration=self.s.exploration)
         self.heartbeat: Callable[[str], None] = lambda stage: None
@@ -83,11 +85,40 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
         self._executor: ProcessPoolExecutor | None = None
         self._last_proposed = 0
 
+    # Délai max d'un aller-retour avec les workers. Un worker spawn peut rester figé au
+    # démarrage (vu sous Windows : CPU nul, aucune réponse) : sans délai, f.result() attend
+    # pour toujours et le runner 24/7 se fige avec lui.
+    POOL_TIMEOUT = 1800.0
+
     def close(self) -> None:
         """Arrête les process d'évaluation (le Store reste à fermer par l'appelant)."""
         if self._executor is not None:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
+
+    def _kill_pool(self) -> None:
+        """Tue les workers sans attendre (un worker figé ferait bloquer shutdown(wait=True))."""
+        ex, self._executor = self._executor, None
+        if ex is None:
+            return
+        for proc in list((getattr(ex, "_processes", None) or {}).values()):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    def _gather(self, futures: list) -> list:
+        """Résultats dans l'ordre, avec une échéance globale ; au-delà : pool tué, BrokenProcessPool."""
+        deadline = time.monotonic() + self.POOL_TIMEOUT
+        out = []
+        try:
+            for f in futures:
+                out.append(f.result(timeout=max(0.0, deadline - time.monotonic())))
+        except FuturesTimeout:
+            self._kill_pool()
+            raise BrokenProcessPool(f"workers sans réponse après {self.POOL_TIMEOUT:.0f} s") from None
+        return out
 
     # ------------------------------------------------- univers & essais a priori
     def _asset_class(self, key: str) -> str:
@@ -111,8 +142,9 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
             spec = self._specs.get(key)
             if spec is None:
                 keys = [a.key for a in self._specs.values() if a.key != key]
-            elif pool == "price":
-                keys = [a.key for a in self._specs.values() if a.key != key and a.kind == "price"]
+            elif pool == "price":  # role=research : historique long réservé à la piste pré-enregistrée
+                keys = [a.key for a in self._specs.values() if a.key != key and a.kind == "price"
+                        and a.role != "research"]
             else:
                 row = {"asset_class": spec.asset_class, "grp": spec.group, "symbol": spec.symbol, "key": spec.key}
                 keys = [a.key for a in self._specs.values()
@@ -217,7 +249,11 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
                 n = min(self._n_workers, len(chunk))
                 futures = [self._pool().submit(run_neff_tasks, [chunk[j] for j in b])
                            for b in np.array_split(np.arange(len(chunk)), n) if len(b)]
-                outs = [o for f in futures for o in f.result()]
+                try:
+                    outs = [o for r in self._gather(futures) for o in r]
+                except BrokenProcessPool:
+                    self._executor = None
+                    raise
             else:
                 outs = [self._neff_local(t) for t in chunk]
             ok = [o for o in outs if o.get("ok")]
@@ -439,10 +475,7 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
         n = min(self._n_workers, len(tasks))
         blocks = [b for b in np.array_split(np.arange(len(tasks)), n) if len(b)]
         futures = [self._pool().submit(run_tasks, [tasks[i] for i in b]) for b in blocks]
-        out: list[dict] = []
-        for f in futures:
-            out.extend(f.result())
-        return out
+        return [o for r in self._gather(futures) for o in r]
 
     def _handle(self, hyp: dict, out: dict, stats: dict) -> None:
         if not out["ok"]:
@@ -587,7 +620,8 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
             # une série « signal » (VIX, FRED, COT, funding…) n'est qu'un leader / une feature :
             # il lui suffit de SIGNAL_MIN_BARS points (COT hebdomadaire) ; les cibles tradables,
             # elles, doivent avoir min_bars barres
-            leaders = [r for r in leaders if r["role"] == "signal" or (r["n_bars"] or 0) >= self.s.min_bars]
+            leaders = [r for r in leaders if r["role"] != "research"
+                       and (r["role"] == "signal" or (r["n_bars"] or 0) >= self.s.min_bars)]
             eligible = [r for r in leaders if r["role"] == "trade"] + self._basket_rows()
             sig = f"{METHODOLOGY}|{self._n_cells}|{len(eligible)}|{len(leaders)}"
             ex = self.store.get_kv("space_exhausted") or {}
@@ -632,6 +666,10 @@ class Pipeline(ForwardStages, LabOps, PreregStage):
             return out
         self.heartbeat("paper")
         out["paper"] = self.paper_trade(should_stop)
+        if should_stop():
+            return out
+        self.heartbeat("bot")
+        out["bot"] = self.bot_feed(should_stop)
         if not should_stop():
             out["lab"] = self.refresh_lab()
         out["duration_s"] = round(self.clock() - t0, 3)

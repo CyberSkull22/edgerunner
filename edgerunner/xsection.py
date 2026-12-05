@@ -46,6 +46,9 @@ class BasketDataset(Dataset):
     opens: pd.DataFrame = field(default_factory=pd.DataFrame)
     carry: pd.DataFrame | None = None
     classes: dict = field(default_factory=dict)
+    # séries auxiliaires par membre (ex. funding des perpétuels), alignées sur l'index du panier
+    # avec des valeurs publiées au plus tard à la barre (cf. `align_aux`)
+    aux: dict = field(default_factory=dict)
 
 
 def build_basket(key: str, members: dict[str, Dataset], classes: dict[str, str] | None = None) -> BasketDataset | None:
@@ -69,6 +72,17 @@ def build_basket(key: str, members: dict[str, Dataset], classes: dict[str, str] 
     quality = {"members": len(members), "n_bars": int(len(df))}
     return BasketDataset(key=key, df=df, ppy=periods_per_year(df.index), quality=quality,
                          closes=closes, opens=opens, carry=carry, classes=dict(classes or {}))
+
+
+def align_aux(index: pd.DatetimeIndex, series: dict[str, pd.Series]) -> pd.DataFrame:
+    """Panneau membres × temps d'une série auxiliaire : à chaque barre, dernière valeur dont
+    l'horodatage (= date de PUBLICATION) est <= celui de la barre. Aucune valeur future."""
+    cols = {}
+    for k, s in series.items():
+        s = s.dropna().sort_index()
+        s = s[~s.index.duplicated(keep="last")]
+        cols[k] = s.reindex(s.index.union(index)).ffill().reindex(index)
+    return pd.DataFrame(cols, index=index)
 
 
 # ----------------------------------------------------------------- poids
@@ -186,3 +200,63 @@ def backtest_weights(ds: BasketDataset, weights: pd.DataFrame, cost_for, short_c
     return BacktestResult(returns=s(net), gross=s(gross), positions=s(np.abs(pos).sum(axis=1)),
                           turnover=s(to), asset_returns=ds.df["ret"].reindex(idx).fillna(0.0),
                           events=s(events))
+
+
+# ------------------------------------------- familles réservées à la piste pré-enregistrée
+def xs_trend_blend(ds: BasketDataset, lookbacks, weighting: str, mode: str, rebalance: int, **_):
+    """Trend multi-vitesses (Goulding, Harvey & Mazzoleni 2023) : moyenne des signes des
+    rendements sur plusieurs horizons (ex. 1, 3 et 12 mois). Aux points de retournement, les
+    horizons divergent et l'exposition baisse au lieu de rester pleine dans le mauvais sens."""
+    c = _filled(ds)
+    lbs = [int(x) for x in lookbacks]
+    sgn = sum(np.sign(c / c.shift(lb) - 1.0) for lb in lbs) / len(lbs)
+    ready = c.shift(max(lbs)).notna()  # tous les horizons disponibles (le plus long suffit)
+    sgn = sgn.where(ds.closes.notna() & ready)
+    if mode == "long_only":
+        sgn = sgn.clip(lower=0.0)
+    if weighting == "inv_vol":
+        iv = 1.0 / _returns(ds).rolling(63, min_periods=63).std().replace(0, np.nan)
+        iv = iv.where(sgn.notna())
+        base = iv.div(iv.sum(axis=1), axis=0)
+    else:
+        valid = sgn.notna()
+        base = valid.astype(float).div(valid.sum(axis=1).replace(0, np.nan), axis=0)
+    n = sgn.notna().sum(axis=1)
+    w = (sgn * base).where(n >= MIN_MEMBERS, 0.0).fillna(0.0)
+    return _rebalance(w, rebalance)
+
+
+def _xs_rank(score: pd.DataFrame) -> pd.DataFrame:
+    """Rang centré dans [-0,5 ; 0,5] (NaN conservés) : comparable d'un score à l'autre."""
+    n = score.notna().sum(axis=1)
+    r = score.rank(axis=1, method="average")
+    return r.sub(1).div((n - 1).replace(0, np.nan), axis=0) - 0.5
+
+
+def xs_valmom(ds: BasketDataset, lookback: int, skip: int, value_lag: int, value_window: int, top: float,
+              mode: str, rebalance: int, **_):
+    """Value + momentum combinés, poids égaux FIXÉS d'avance (Asness, Moskowitz & Pedersen 2013 ;
+    corrélation value / momentum ≈ -0,5 dans chaque classe). Momentum = rendement lookback-skip ;
+    value = log(prix moyen entre value_lag - value_window/2 et value_lag + value_window/2 barres plus
+    tôt / prix actuel) : la mesure de value d'AMP pour les matières premières (renversement 5 ans)."""
+    c = _filled(ds)
+    mom = c.shift(skip) / c.shift(lookback) - 1.0
+    half = int(value_window) // 2
+    past = c.shift(int(value_lag) - half).rolling(int(value_window), min_periods=int(value_window) // 2).mean()
+    val = np.log(past / c)
+    ok = ds.closes.notna() & mom.notna() & val.notna()
+    score = (0.5 * _xs_rank(mom.where(ok)) + 0.5 * _xs_rank(val.where(ok))).where(ok)
+    return _rebalance(_select(score, top, mode), rebalance)
+
+
+def xs_funding_carry(ds: BasketDataset, top: float, mode: str, rebalance: int, smooth: int, **_):
+    """Crypto : long les jetons au funding des perpétuels le plus FAIBLE, short les plus élevés
+    (spot). Un funding élevé = demande de levier acheteuse ; la prime de « crypto carry »
+    (Schmeling, Schrimpf & Todorov, BIS WP 1087) se paie par une sous-performance du spot.
+    Exige la série auxiliaire `funding` du panier."""
+    f = ds.aux.get("funding") if ds.aux else None
+    if f is None or f.empty:
+        return pd.DataFrame(0.0, index=ds.closes.index, columns=ds.closes.columns)
+    f = f.reindex(index=ds.closes.index, columns=ds.closes.columns)
+    score = -f.rolling(int(smooth), min_periods=1).mean().where(ds.closes.notna() & f.notna())
+    return _rebalance(_select(score, top, mode), rebalance)

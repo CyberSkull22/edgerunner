@@ -11,6 +11,10 @@ Sources de séries (« signal seulement », jamais tradées) — gratuites, sans
 - FundingSource   : funding rate des perpétuels crypto (Binance USDⓈ-M via ccxt)
 - DerivedSource   : ratio / écart de deux séries déjà collectées (ex. VIX / VIX3M)
 
+Sources d'historique long (role: research, piste pré-enregistrée seulement) :
+- FredSource (kind: price) : changes quotidiens H.10 depuis 1971 (DEXJPUS, DEXUSUK…)
+- FrenchSource    : portefeuilles d'industries quotidiens de Ken French depuis 1926
+
 Règle anti look-ahead des séries : chaque valeur est horodatée à l'instant où elle
 devient PUBLIQUE (pas à sa date d'observation). L'alignement sur la cible
 (`signals.align_leader`) n'utilise ensuite que des valeurs strictement antérieures.
@@ -29,6 +33,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 import zlib
 from typing import Callable, Protocol
 
@@ -263,6 +268,20 @@ class SyntheticSource:
         return normalize_ohlcv(df)
 
 
+# Séries de change FRED H.10 -> paire au format Yahoo (même sens de cotation) : carry FX
+FRED_FX_PAIRS = {
+    "DEXUSEU": "EURUSD", "DEXUSUK": "GBPUSD", "DEXJPUS": "USDJPY", "DEXUSAL": "AUDUSD",
+    "DEXSZUS": "USDCHF", "DEXCAUS": "USDCAD", "DEXUSNZ": "NZDUSD", "DEXMXUS": "USDMXN",
+    "DEXSFUS": "USDZAR",
+}
+
+
+def fx_pair(symbol: str) -> str | None:
+    """'EURUSD=X' ou 'DEXUSEU' -> 'EURUSD' (None si ce n'est pas une paire reconnue)."""
+    sym = FRED_FX_PAIRS.get(symbol, symbol.replace("=X", ""))
+    return sym if len(sym) == 6 and sym.isalpha() else None
+
+
 class FredSource:
     """Séries FRED via le CSV public (sans clé API). Symbole = identifiant FRED (ex. T10Y2Y).
 
@@ -274,6 +293,7 @@ class FredSource:
 
     name = "fred"
     URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id={id}"
+    backfill = True  # le CSV contient tout l'historique : un history_start avancé se rattrape
 
     def __init__(self, history_start: str = "2010-01-01", min_interval: float = 1.0,
                  publication_lag_bdays: int = 1, timeout: float = 30.0, getter=None, **_):
@@ -294,6 +314,80 @@ class FredSource:
         avail = (obs + BDay(self.lag)).tz_localize("UTC")
         values = pd.to_numeric(df[symbol], errors="coerce")  # FRED code les manquants par "."
         return _finish(pd.Series(values.to_numpy(), index=avail), start, self.history_start, f"FRED {symbol}")
+
+
+class FrenchSource:
+    """Portefeuilles quotidiens de la Kenneth R. French Data Library (CSV zippé public).
+
+    Symbole = '<fichier>/<colonne>', ex. '12_Industry_Portfolios_daily/NoDur' : fichier
+    `<fichier>_CSV.zip`, première section (« Average Value Weighted Returns -- Daily »), colonne
+    donnée. Rendements en % -> niveau de prix (base 100). La base est révisée chaque année (CRSP) :
+    chaque collecte renvoie TOUT l'historique, qui remplace l'ancien (un raccord entre deux
+    millésimes créerait un faux rendement). Mise à jour mensuelle, ~2 mois de retard : série
+    `role: research` seulement (tests historiques), jamais tradée."""
+
+    name = "french"
+    URL = "https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/ftp/{file}_CSV.zip"
+    backfill = True
+
+    def __init__(self, history_start: str = "1926-01-01", min_interval: float = 2.0, timeout: float = 120.0,
+                 cache_seconds: float = 6 * 3600, getter=None, clock=time.time, **_):
+        self.history_start = history_start
+        self.min_interval = float(min_interval)
+        self.timeout = timeout
+        self.cache_seconds = float(cache_seconds)
+        self.clock = clock
+        self.get = getter or self._download
+        self._files: dict[str, tuple[float, pd.DataFrame]] = {}
+
+    def _download(self, url: str) -> bytes:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+        with urllib.request.urlopen(req, timeout=self.timeout) as resp:  # noqa: S310 (URL https fixe)
+            return resp.read()
+
+    @staticmethod
+    def parse(text: str) -> pd.DataFrame:
+        """Première section d'un CSV French quotidien -> DataFrame de rendements en %."""
+        lines = text.splitlines()
+        head = next((i for i, l in enumerate(lines) if l.strip().startswith(",")), None)
+        if head is None:
+            raise NoDataError("French : en-tête introuvable")
+        cols = [c.strip() for c in lines[head].split(",")[1:]]
+        rows, idx = [], []
+        for l in lines[head + 1:]:
+            parts = [p.strip() for p in l.split(",")]
+            if len(parts) != len(cols) + 1 or not parts[0].isdigit() or len(parts[0]) != 8:
+                break  # fin de la première section
+            idx.append(pd.Timestamp(parts[0]))
+            rows.append([float(p) for p in parts[1:]])
+        df = pd.DataFrame(rows, index=pd.DatetimeIndex(idx), columns=cols)
+        return df.where(df > -99.0)  # -99.99 / -999 = manquant
+
+    def _file(self, name: str) -> pd.DataFrame:
+        hit = self._files.get(name)
+        if hit and self.clock() - hit[0] < self.cache_seconds:
+            return hit[1]
+        raw = self.get(self.URL.format(file=urllib.parse.quote(name)))
+        with zipfile.ZipFile(io.BytesIO(raw)) as z:
+            text = z.read(z.namelist()[0]).decode("latin-1")
+        df = self.parse(text)
+        self._files[name] = (self.clock(), df)
+        return df
+
+    def fetch(self, symbol: str, timeframe: str, start: pd.Timestamp | None) -> pd.DataFrame:
+        if timeframe != "1d":
+            raise ValueError("French : seul le timeframe 1d est supporté")
+        file, _, col = symbol.partition("/")
+        df = self._file(file)
+        if col not in df.columns:
+            raise NoDataError(f"French : colonne {col!r} absente de {file}")
+        r = df[col].dropna() / 100.0
+        r = r[r.index >= pd.Timestamp(self.history_start)]
+        if len(r) == 0:
+            raise NoDataError(f"French {symbol}: aucune donnée")
+        level = 100.0 * (1.0 + r).cumprod()
+        # historique complet à chaque fois (révisions annuelles) : `start` est ignoré
+        return series_frame(pd.Series(level.to_numpy(), index=level.index.tz_localize("UTC")))
 
 
 class CftcCotSource:
@@ -477,6 +571,7 @@ SOURCE_REGISTRY: dict[str, type] = {
     "cftc_cot": CftcCotSource,
     "funding": FundingSource,
     "derived": DerivedSource,
+    "french": FrenchSource,
 }
 
 
@@ -544,8 +639,16 @@ class Collector:
             raise RuntimeError(f"Source {spec.source} désactivée ou inconnue")
         existing = self.store.read_bars(spec.key)
         start = None
+        backfill = None
         if existing is not None and len(existing):
             start = existing.index[max(0, len(existing) - self.settings.overlap_bars)]
+            # history_start avancé (ex. FRED 2010 -> 1971 pour le carry FX long) : une seule
+            # recollecte complète, pour les sources dont la réponse contient tout l'historique
+            hs = getattr(source, "history_start", None)
+            if getattr(source, "backfill", False) and hs and existing.index[0] > _utc(hs) + pd.Timedelta(days=31):
+                done = (self.store.get_kv("backfilled") or {}).get(spec.key)
+                if done != hs:
+                    start, backfill = None, hs
         new = normalize_ohlcv(self._fetch_with_retry(source, spec, start))
         n_before = 0 if existing is None else len(existing)
         merged = merge_bars(existing, new)
@@ -565,6 +668,10 @@ class Collector:
             last_error=None,
             quality=dumps(quality_report(merged)),
         )
+        if backfill is not None:
+            done = self.store.get_kv("backfilled") or {}
+            done[spec.key] = backfill
+            self.store.set_kv("backfilled", done)
         return len(merged) - n_before
 
     def collect(self, specs: list[AssetSpec], should_stop: Callable[[], bool] = lambda: False,

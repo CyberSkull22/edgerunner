@@ -231,6 +231,23 @@ MIGRATIONS = [
     ("assets", "role", "TEXT NOT NULL DEFAULT 'trade'"),
     # position détenue AVANT la dernière décision (exécution next_open : porte le gap de nuit)
     ("paper_books", "prev_position", "REAL"),
+    # test post-publication de la piste pré-enregistrée
+    ("prereg", "published", "TEXT"),
+    ("prereg", "pub_status", "TEXT"),
+    ("prereg", "pub_bars", "INTEGER"),
+    ("prereg", "pub_years", "REAL"),
+    ("prereg", "pub_t", "REAL"),
+    ("prereg", "pub_p", "REAL"),
+    ("prereg", "pub_sharpe", "REAL"),
+    ("prereg", "pub_return", "REAL"),
+    # découverte sur données <= coupure, thème a priori, vol historique (portefeuille 1/vol),
+    # plus haut t forward aux checkpoints (recyclage d'α), e-process forward
+    ("prereg", "discovered", "TEXT"),
+    ("prereg", "theme", "TEXT"),
+    ("prereg", "hist_vol", "REAL"),
+    ("prereg", "fwd_tmax", "INTEGER"),
+    ("prereg", "fwd_e", "REAL"),
+    ("prereg", "fwd_e_neg", "REAL"),
 ]
 # Remplacés par des index couvrants (cf. SCHEMA) : même préfixe, donc redondants.
 OBSOLETE_INDEXES = ("idx_res_verdict", "idx_res_asset", "idx_res_cell", "idx_hyp_status")
@@ -803,16 +820,16 @@ class Store(ForwardStore, PreregStore):
 
     # ------------------------------------------------------- paniers / labo / migration
     def upsert_basket(self, key: str, name: str, n_bars: int, first_bar: str | None, last_bar: str | None,
-                      last_fetch: float | None, quality: dict | None = None) -> None:
+                      last_fetch: float | None, quality: dict | None = None, role: str = "trade") -> None:
         """Pseudo-actif « panier » (cross-section) : visible du dashboard et des jointures."""
         with self.tx() as c:
             c.execute(
                 "INSERT INTO assets(key, symbol, source, timeframe, asset_class, grp, first_bar, last_bar, "
-                "n_bars, last_fetch, quality, kind, role) VALUES(?,?,?,?,?,?,?,?,?,?,?,'basket','trade') "
+                "n_bars, last_fetch, quality, kind, role) VALUES(?,?,?,?,?,?,?,?,?,?,?,'basket',?) "
                 "ON CONFLICT(key) DO UPDATE SET first_bar=excluded.first_bar, last_bar=excluded.last_bar, "
-                "n_bars=excluded.n_bars, last_fetch=excluded.last_fetch, quality=excluded.quality",
+                "n_bars=excluded.n_bars, last_fetch=excluded.last_fetch, quality=excluded.quality, role=excluded.role",
                 (key, name, "basket", key.rsplit(":", 1)[-1], "basket", name, first_bar, last_bar,
-                 int(n_bars), last_fetch, dumps(quality or {})))
+                 int(n_bars), last_fetch, dumps(quality or {}), role))
 
     def migrate_methodology(self, untradable: Iterable[str], neff_reset: Iterable[str], now: float,
                             progress=None, batch: int = 100_000) -> dict:

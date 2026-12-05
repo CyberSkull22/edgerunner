@@ -7,6 +7,7 @@ import json
 import numpy as np
 
 from . import lab, xsection
+from .collector import fx_pair
 
 # Version de la méthodologie d'évaluation. Un changement déclenche UNE migration automatique :
 # toutes les hypothèses sont réévaluées avec les nouvelles règles, sans perdre le suivi forward
@@ -55,10 +56,11 @@ class LabOps:
         for spec in self.config.assets:
             if spec.asset_class != "fx" or spec.kind != "price":
                 continue
-            sym = spec.symbol.replace("=X", "")
-            if len(sym) != 6:
+            sym = fx_pair(spec.symbol)  # 'EURUSD=X' (Yahoo) ou 'DEXUSEU' (FRED H.10)
+            if sym is None:
                 continue
-            kb, kq = self.s.fx_rate_key(sym[:3]), self.s.fx_rate_key(sym[3:])
+            res = spec.role == "research"
+            kb, kq = self.s.fx_rate_key(sym[:3], res), self.s.fx_rate_key(sym[3:], res)
             if not kb or not kq:
                 continue
             ver = tuple((self._meta(k) or {}).get("version") for k in (spec.key, kb, kq))
@@ -91,19 +93,26 @@ class LabOps:
     def _sync_baskets(self) -> int:
         """Enregistre / met à jour les paniers (pseudo-actifs) dont un membre a changé."""
         n = 0
-        for key, spec in self.s.baskets.items():
+        research = set(self.s.research_baskets)
+        for key, spec in {**self.s.baskets, **self.s.research_baskets}.items():
             metas = {k: self._meta(k) for k in spec["members"]}
             ver = tuple(sorted((k, m["version"]) for k, m in metas.items() if m))
-            if len(ver) < xsection.MIN_MEMBERS or self._basket_versions.get(key) == ver:
+            if len(ver) < xsection.MIN_MEMBERS:
+                continue
+            # séries auxiliaires (funding…) : leur mise à jour doit aussi rafraîchir le panier
+            aux_metas = {k: self._meta(k) for keys in self.cache.aux_keys(key, spec).values() for k in keys.values()}
+            ver = ver + tuple(sorted((k, m["version"]) for k, m in aux_metas.items() if m))
+            if self._basket_versions.get(key) == ver:
                 continue
             ds = xsection.build_basket(key, {k: self.cache.get(k) for k, m in metas.items() if m},
                                        spec.get("classes"))
             if ds is None:
                 continue
-            last_fetch = max(float(m["version"][2] or 0) for m in metas.values() if m)
+            last_fetch = max(float(m["version"][2] or 0) for m in [*metas.values(), *aux_metas.values()] if m)
             self.store.upsert_basket(key, spec["name"], len(ds), ds.df.index[0].isoformat(),
                                      ds.df.index[-1].isoformat(), last_fetch,
-                                     {"members": ds.quality.get("members"), "has_carry": ds.carry is not None})
+                                     {"members": ds.quality.get("members"), "has_carry": ds.carry is not None},
+                                     role="research" if key in research else "trade")
             self._basket_versions[key] = ver
             n += 1
         if n:

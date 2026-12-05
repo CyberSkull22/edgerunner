@@ -28,6 +28,7 @@ edgerunner status                   # état JSON + top edges
 edgerunner watchlist                # quasi-edges jugés sur les seules barres postérieures (--all)
 edgerunner lab                      # rapport du labo : entonnoir, puissance, confirmés, portefeuille paper
 edgerunner lab --power              # recalcule l'analyse de puissance maintenant
+edgerunner bot                     # flux pour un bot : positions cibles (live / pilot) ; --refresh, --json
 edgerunner compact                  # allège la base (métriques des rejets) + VACUUM
 edgerunner reset-research --yes     # archive la base de recherche, repart à zéro (barres gardées)
 pytest                              # batterie de tests (≈6 min, hors réseau)
@@ -281,8 +282,9 @@ justification chacune) et chacune est **un seul test** :
 |---|---|---|---|
 | historique | barres ≤ gel, calculé une fois | Holm à `alpha_hist` (5 %) sur **toutes** les hypothèses jamais déclarées + le portefeuille | `supported` |
 | historique portefeuille | moyenne équipondérée des hypothèses actives, chacune jusqu'à son gel ; calculé une fois, quand toutes sont gelées | un test de plus dans la même famille de Holm (m + 1) | `supported` |
-| forward individuel | barres > gel, checkpoints tous les `fwd_min_bars` (252) jusqu'à `fwd_max_bars` (1 260) | Bonferroni hypothèses × checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
-| forward portefeuille | moyenne équipondérée de toutes les hypothèses actives | Bonferroni sur les checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
+| post-publication | barres > `published` (date de l'article qui a fixé les paramètres) et ≤ gel, calculé une fois | Holm à `alpha_hist`, famille à part : toutes les hypothèses + le portefeuille | `supported` |
+| forward individuel | barres > gel, checkpoints tous les `fwd_min_bars` (252) jusqu'à `fwd_max_bars` (1 260) | Bonferroni entre hypothèses, seuil séquentiel de Pocock entre checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
+| forward portefeuille | moyenne équipondérée de toutes les hypothèses actives | Pocock sur les checkpoints, à `alpha_fwd`/2 | `confirmed` / `expired` |
 
 - **Gel** : à la première date où l'hypothèse a `min_hist_bars` barres avec position. Le test
   historique ne voit que les barres antérieures et n'est jamais recalculé ; un verdict forward
@@ -299,6 +301,17 @@ justification chacune) et chacune est **un seul test** :
   est le test le plus puissant.
 - **Limite** : la littérature qui a inspiré ces paramètres a vu une partie des années testées.
   Un `supported` historique est un indice fort, pas une preuve ; seul `confirmed` (forward) en est une.
+- **Post-publication** (McLean & Pontiff 2016) : les barres postérieures à la publication de
+  l'article n'ont jamais été vues par son auteur, c'est un hors-échantillon pour les paramètres,
+  disponible tout de suite au lieu d'attendre des années de forward. La date (`published`,
+  `AAAA`, `AAAA-MM` ou `AAAA-MM-JJ`) est celle de l'article cité ; elle est figée en base au premier
+  calcul et le test n'est jamais refait. Limite : le **choix** des primes est fait aujourd'hui, en
+  sachant lesquelles ont survécu ; Holm sur tout ce qui a été déclaré, échecs compris, en limite
+  l'effet sans l'annuler. D'où un niveau intermédiaire dans le flux bot (`postpub`), pas `live`.
+- **Regards séquentiels** : les checkpoints portent sur des données cumulées (le k-ième contient
+  le précédent), donc très corrélés. Le seuil constant de Pocock (calculé exactement, par
+  intégration numérique) garantit le même risque que Bonferroni sur les regards, avec une barre
+  plus basse : z 2,42 au lieu de 2,58 pour le portefeuille (5 regards). Même règle pour la watchlist.
 - Pas d'échec anticipé en forward : un edge de Sharpe 0,7 a une chance sur quatre d'être négatif
   après un an.
 - **Portefeuille** : des primes peu corrélées ont, ensemble, un Sharpe bien supérieur à celui de
@@ -323,6 +336,80 @@ sont corrélés) : le seul test est celui du portefeuille groupé.
 
 `edgerunner prereg` (`--refresh` exécute l'étape tout de suite), ligne dans `edgerunner lab` et
 `status`, API `/api/prereg`. Étape `prereg` du cycle, après la watchlist.
+
+### Leviers de puissance (cf. `docs/recherche-pertinence-edges.md`)
+
+Le goulot est la **puissance** : avec ~16 ans d'ETF, le Sharpe détecté une fois sur deux est
+≈ 0,65, alors que les primes réalistes sont à 0,3-0,5. Ce qui a été ajouté pour la relever, sans
+toucher au contrôle d'erreur :
+
+- **Historiques longs, jamais tradés** (`role: research`) : FRED H.10 (`fred_long`, change
+  quotidien depuis 1971 ; taux courts `fx_carry.research_rates` : DFF, ECB, séries OCDE
+  mensuelles), Ken French (`french`, 12 portefeuilles sectoriels US depuis 1926, symbole
+  `fichier/colonne`). Ils alimentent des paniers `research: true` (`settings.research_baskets`),
+  invisibles de la recherche exploratoire (ni cible, ni leader, ni cellule du FDR). Une source
+  `backfill` dont `history_start` recule est recollectée une fois en entier.
+- **Jumelles `trade_as`** : `carry_fx_long` teste le carry FX sur 55 ans mais le bot trade
+  `carry_fx` (ETF/paires actuels). La jumelle compte dans m (Holm) mais **une seule fois** dans les
+  portefeuilles ; le bot l'exécute via la jumelle tradable, avec les coupe-circuits de celle-ci.
+- **Familles réservées à la piste pré-enregistrée** (absentes du catalogue exploratoire) :
+  `xs_trend_blend` (trend 1-3-12 mois, Hurst-Ooi-Pedersen), `xs_valmom` (value 5 ans + momentum,
+  Asness-Moskowitz-Pedersen), `xs_funding_carry` (crypto : long funding bas / court funding haut,
+  données `aux` du panier, utilisées seulement à partir de leur horodatage).
+- **Procédure forward graphique** (`prereg.fwd_procedure: graph`, Bretz 2009) : départ α/2 au
+  portefeuille, α/(2m) à chaque hypothèse ; un portefeuille confirmé rejuge chaque hypothèse à α/m
+  sur son plus haut t passé, une hypothèse confirmée cède son α au portefeuille. Jamais plus faible
+  que l'ancienne règle (`split`). Une hypothèse aux regards épuisés reste `pending` jusqu'au
+  verdict du portefeuille. **Règles figées** (kv `prereg_fwd_rules`) dès qu'un checkpoint forward a
+  été jugé : une base existante garde `split` / `equal`.
+- **Portefeuille pondéré par l'inverse de la vol** (`fwd_weighting: inv_vol`, vol par barre de
+  chaque stratégie, couverte du bêta, estimée sur les barres ≤ gel).
+- **A posteriori bayésien du Sharpe** (normal-normal) : a priori par thème (`prior_sharpe`,
+  `prior_sd`), segments disjoints : avant publication rétréci de `prepub_haircut` (50 %, McLean &
+  Pontiff), après publication, forward. L'effet est celui du test (t / √années : couvert du bêta
+  pour un test alpha). Colonne `post` de `edgerunner prereg`. **Ce n'est pas un test** : il sert à
+  dimensionner le bot (`bot.sizing: posterior` : budget × min(1, a posteriori / `posterior_ref`)).
+- **Alarme d'échec anytime-valid** (e-process, mélange de Robbins sur les rendements forward
+  standardisés par blocs de 21 barres) : `fwd_e_neg ≥ 1/e_alpha` (20) coupe un pari pris tôt
+  (`bot.e_exit`). Regarder chaque jour ne gonfle pas le risque (inégalité de Ville).
+- **Découverte sur une moitié** (`edgerunner discover --split 1995-01-01`) : explore les familles
+  de panier sur les paniers longs avec les seules barres ≤ coupure, propose les meilleures (un par
+  panier × thème) en YAML avec `discovered: <coupure>`. Collées dans la config, leur test
+  historique est ignoré (`n/a`) et seul compte le test après la coupure (mécanique
+  post-publication). Rien n'est ajouté automatiquement.
+
+**Coût** : chaque hypothèse déclarée relève la barre de toutes les autres, pour toujours. La
+config par défaut passe de 11 à 20 hypothèses ; le prochain cycle (ou `edgerunner prereg
+--refresh`) les **déclare définitivement**.
+
+## Sortie pour un bot
+
+Le labo publie à chaque cycle (étape `bot`, après `paper`) **ce qu'il faut détenir après la
+dernière clôture**, dans `~/.edgerunner/bot/signals.json` (historique des changements :
+`signals_history.jsonl`), `edgerunner bot` et l'API `/api/bot`. Seules deux catégories en sortent :
+
+| Niveau | Condition | Budget |
+|---|---|---|
+| `live` | confirmé sur des barres postérieures au gel : pré-enregistrée ou portefeuille pré-enregistré `confirmed`, watchlist `confirmed` | `bot.live_scale` (1) |
+| `postpub` | pré-enregistrée (ou portefeuille) `supported` par le test post-publication, forward en cours | `bot.postpub_scale` (0,5) |
+| `pilot` | pré-enregistrée (ou portefeuille) `supported` par le test historique (Holm) seulement, forward en cours | `bot.pilot_scale` (0,25) |
+
+- `postpub` et `pilot` sont **des paris pris tôt**, assumés comme tels : chacun est retiré si le forward le rend
+  `expired` ou si son rendement depuis le gel passe sous `-bot.pilot_max_fwd_loss` (15 %).
+  `bot.postpub: false` et `bot.pilot: false` = rien avant une confirmation forward.
+- Rien d'autre n'en sort : ni les edges « validés » de la recherche exploratoire, ni la probation,
+  ni la watchlist en cours.
+- Poids cibles calculés par les fonctions du backtest sur les seules barres clôturées :
+  `execution: next_open` (ordre à l'ouverture suivante) ou `close` (signal calendaire, ordre MOC).
+  Une stratégie testée en alpha est publiée **couverte du bêta** estimé avant le gel, comme dans
+  son test forward (ex. `lowvol_sectors` : long les secteurs peu volatils, court le panier).
+- `bot.sizing: posterior` (défaut) : chaque budget est multiplié par min(1, Sharpe a posteriori /
+  `bot.posterior_ref`), 0 si l'a posteriori est négatif ; `tiers` = budget plein du niveau. Un pari
+  pris tôt est aussi coupé par l'alarme e-process (`bot.e_exit`).
+- Budgets normalisés (somme ≤ 1) ; `book` = exposition nette agrégée par instrument, en fraction
+  du capital. Une unité dont les données ont plus de `bot.stale_days` jours est marquée `stale` et
+  sort du livre ; une unité dont un membre n'a pas pu être calculé n'a aucune cible.
+- Le bot reste maître des ordres, de la taille en capital et du risque d'exécution.
 
 ## Robustesse 24/7
 

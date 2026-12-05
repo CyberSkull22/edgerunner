@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS prereg (
     params TEXT NOT NULL,
     test TEXT NOT NULL,
     rationale TEXT,
+    published TEXT,
     status TEXT NOT NULL DEFAULT 'active',
     declared_at REAL NOT NULL,
     registered_at REAL,
@@ -30,6 +31,19 @@ CREATE TABLE IF NOT EXISTS prereg (
     hist_mean_t REAL,
     hist_beta REAL,
     hist_years REAL,
+    pub_status TEXT,
+    pub_bars INTEGER,
+    pub_years REAL,
+    pub_t REAL,
+    pub_p REAL,
+    pub_sharpe REAL,
+    pub_return REAL,
+    discovered TEXT,
+    theme TEXT,
+    hist_vol REAL,
+    fwd_tmax REAL,
+    fwd_e REAL,
+    fwd_e_neg REAL,
     fwd_status TEXT NOT NULL DEFAULT 'waiting',
     fwd_bars INTEGER NOT NULL DEFAULT 0,
     fwd_sharpe REAL,
@@ -47,6 +61,8 @@ PREREG_FIELDS = {
     "registered_at", "frozen_end", "hist_start", "hist_bars", "hist_sharpe", "hist_return", "hist_t", "hist_p",
     "hist_alpha_t", "hist_mean_t", "hist_beta", "hist_years", "fwd_status", "fwd_bars", "fwd_sharpe", "fwd_return", "fwd_t", "z_required",
     "checkpoint", "last_bar", "checked_at", "decided_at",
+    "pub_status", "pub_bars", "pub_years", "pub_t", "pub_p", "pub_sharpe", "pub_return",
+    "hist_vol", "fwd_tmax", "fwd_e", "fwd_e_neg",
 }
 
 
@@ -62,12 +78,21 @@ class PreregStore:
         with self.tx() as c:
             for h in specs:
                 if h["id"] not in have:
-                    c.execute("INSERT INTO prereg(id, name, asset_key, family, params, test, rationale, declared_at) "
-                              "VALUES(?,?,?,?,?,?,?,?)",
+                    c.execute("INSERT INTO prereg(id, name, asset_key, family, params, test, rationale, published, "
+                              "discovered, theme, declared_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
                               (h["id"], h["name"], h["asset_key"], h["family"], json.dumps(h["params"], sort_keys=True),
-                               h["test"], h.get("rationale") or "", now))
+                               h["test"], h.get("rationale") or "", h.get("published"), h.get("discovered"),
+                               h.get("theme"), now))
                     out["declared"].append(h["name"])
-                elif have[h["id"]] == "withdrawn":
+                    continue
+                # date de publication : un fait, pas un choix. Renseignée une fois (hypothèses déclarées
+                # avant le champ), puis figée : la déplacer après avoir vu le test serait du bricolage.
+                if h.get("published"):
+                    c.execute("UPDATE prereg SET published=? WHERE id=? AND published IS NULL AND pub_status IS NULL",
+                              (h["published"], h["id"]))
+                if h.get("theme"):  # thème = a priori du dimensionnement, pas une partie du test
+                    c.execute("UPDATE prereg SET theme=? WHERE id=?", (h["theme"], h["id"]))
+                if have[h["id"]] == "withdrawn":
                     c.execute("UPDATE prereg SET status='active' WHERE id=?", (h["id"],))
                     out["restored"].append(h["name"])
             for hid, status in have.items():

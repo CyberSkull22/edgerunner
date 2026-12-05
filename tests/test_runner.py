@@ -14,7 +14,7 @@ def test_runs_n_cycles_and_marks_stopped(make_pipeline):
     assert r.run(max_cycles=2) == 2
     hb = p.store.get_kv("runner")
     assert hb["state"] == "stopped" and hb["cycles"] == 2
-    msgs = [e["message"] for e in p.store.recent_events(20)]
+    msgs = [e["message"] for e in p.store.recent_events(200)]
     assert any("démarré" in m for m in msgs) and any("arrêté" in m for m in msgs)
 
 
@@ -112,7 +112,7 @@ def test_cycle_exception_does_not_kill_runner(make_pipeline):
     sleeps = []
     r = Runner(p, sleep=sleeps.append)
     assert r.run(max_cycles=2) == 2
-    assert any(e["level"] == "error" for e in p.store.recent_events(20))
+    assert any(e["level"] == "error" for e in p.store.recent_events(500))
     assert sleeps, "backoff attendu après un échec"
 
 

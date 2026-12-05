@@ -129,7 +129,13 @@ def test_default_config_preregistered_are_valid():
     cfg = load_config()
     pr = cfg.settings.preregistered
     assert len(pr) >= 8
-    assert all(h["asset_key"] in cfg.settings.baskets for h in pr)
+    s = cfg.settings
+    assert all(h["asset_key"] in s.baskets or h["asset_key"] in s.research_baskets for h in pr)
+    # une hypothèse sur données « recherche » (historique long) doit avoir une jumelle tradable
+    names = {h["name"]: h for h in pr}
+    for h in pr:
+        if h["asset_key"] in s.research_baskets:
+            assert h["trade_as"] in names and names[h["trade_as"]]["asset_key"] in s.baskets
     assert len({prereg_id(h) for h in pr}) == len(pr)
 
 

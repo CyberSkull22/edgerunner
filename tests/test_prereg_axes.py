@@ -9,10 +9,9 @@ import dataclasses
 import numpy as np
 import pandas as pd
 import pytest
-from scipy import stats
 
 from edgerunner.config import ConfigError, load_config
-from edgerunner.evaluation import watch_threshold
+from edgerunner.evaluation import _no_crossing, watch_threshold
 from edgerunner.lab import lab_portfolio
 from edgerunner.prereg import eb_shrink, prereg_report, window_portfolio
 from edgerunner.processing import Dataset, periods_per_year
@@ -122,8 +121,9 @@ def test_weighted_bonferroni_spends_alpha_on_strong_priors():
     z_strong = watch_threshold(12.5 / 2.0, 5, 0.05)
     z_weak = watch_threshold(12.5 / 0.5, 5, 0.05)
     assert z_strong < watch_threshold(10, 5, 0.05) < z_weak
-    total = sum(5 * 5 * (1 - stats.norm.cdf(z)) for z in (z_strong, z_weak))  # candidats × regards
-    assert total == pytest.approx(0.05, rel=1e-6)                   # la somme des α_i reste α
+    # P(franchissement sur 5 regards) de chaque candidat (Pocock), sommée sur les 10 candidats
+    total = sum(5 * (1 - _no_crossing(z, 5)) for z in (z_strong, z_weak))
+    assert total <= 0.05 and total == pytest.approx(0.05, rel=5e-3)  # la somme des α_i reste α
 
 
 def test_watchlist_min_prior_validated(tmp_path):
@@ -167,3 +167,14 @@ def test_lab_portfolio_hides_sharpe_before_min_days():
     assert lab_portfolio(rows[:6])["sharpe"] is None
     assert lab_portfolio(rows[:39])["sharpe"] is None
     assert lab_portfolio(rows)["sharpe"] is not None
+
+
+def test_pocock_matches_tables_and_never_exceeds_bonferroni():
+    from edgerunner.evaluation import z_sequential
+    assert z_sequential(0.025, 1) == pytest.approx(1.95996, abs=1e-4)
+    assert z_sequential(0.025, 2) == pytest.approx(2.178, abs=5e-3)     # Pocock (1977), unilatéral
+    assert z_sequential(0.025, 5) == pytest.approx(2.413, abs=5e-3)
+    for a, k in ((0.025, 5), (1e-4, 6), (0.05, 10)):
+        bonf = float(__import__("scipy.stats").stats.norm.ppf(1 - a / k))
+        assert z_sequential(a, k) <= bonf + 1e-12
+        assert 1 - _no_crossing(z_sequential(a, k), k) <= a * 1.0001    # jamais plus de α

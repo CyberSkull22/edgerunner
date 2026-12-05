@@ -173,6 +173,27 @@ class DatasetCache:
             return self._assets.get(key)
         return self.store.get_asset(key)
 
+    def aux_keys(self, key: str, spec: dict) -> dict[str, dict[str, str]]:
+        """{nom aux: {membre: clé de la série}} d'après les gabarits du panier."""
+        tf = key.rsplit(":", 1)[-1]
+        syms = spec.get("symbols") or {}
+        return {name: {m: tpl.format(symbol=syms.get(m, m.split(":", 1)[-1].rsplit(":", 1)[0]), timeframe=tf)
+                       for m in spec["members"]}
+                for name, tpl in (spec.get("aux") or {}).items()}
+
+    def _basket_aux(self, key: str, spec: dict, ds) -> dict:
+        from .xsection import align_aux
+        out = {}
+        for name, keys in self.aux_keys(key, spec).items():
+            series = {}
+            for m, k in keys.items():
+                d = self.get(k)
+                if d is not None and len(d) and m in ds.closes.columns:
+                    series[m] = d.df["close"]
+            if series:
+                out[name] = align_aux(ds.closes.index, series).reindex(columns=ds.closes.columns)
+        return out
+
     def get(self, key: str) -> Dataset | None:
         asset = self._asset_row(key)
         if not asset or not asset.get("n_bars"):
@@ -185,11 +206,15 @@ class DatasetCache:
             return hit[1]
         self.misses += 1
         if key in self.baskets:
-            from .xsection import build_basket  # import local : xsection dépend de ce module
+            from .xsection import (
+                build_basket,  # import local : xsection dépend de ce module
+            )
             spec = self.baskets[key]
             ds = build_basket(key, {k: self.get(k) for k in spec["members"]}, spec.get("classes"))
             if ds is None:
                 return None
+            if spec.get("aux"):
+                ds.aux = self._basket_aux(key, spec, ds)
             self._cache[key] = (version, ds)
             self._cache.move_to_end(key)
             return ds

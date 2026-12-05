@@ -486,6 +486,47 @@ FAMILIES: dict[str, Family] = {
 }
 
 
+# Familles de panier RÉSERVÉES à la piste pré-enregistrée : hors de FAMILIES, donc invisibles de la
+# recherche exploratoire, du FDR global (m des cellules inchangé) et du golden master.
+PREREG_FAMILIES: dict[str, Family] = {
+    f.name: f
+    for f in [
+        Family("xs_trend_blend", xsection.xs_trend_blend,
+               {"lookbacks": [[21, 63, 252]], "weighting": ["inv_vol"], "mode": MODES, "rebalance": [5]},
+               "Trend multi-vitesses : moyenne des signes sur plusieurs horizons", timeframes=("1d",),
+               constraint=lambda p: isinstance(p.get("lookbacks"), (list, tuple)) and len(p["lookbacks"]) >= 1
+               and all(int(x) > 0 for x in p["lookbacks"]),
+               basket=True, overlays=False, prior="strong"),
+        Family("xs_valmom", xsection.xs_valmom,
+               {"lookback": [252], "skip": [21], "value_lag": [1260], "value_window": [252], "top": [0.34],
+                "mode": MODES, "rebalance": [21]},
+               "Value (renversement 5 ans) + momentum 12-1, poids égaux", timeframes=("1d",),
+               constraint=lambda p: p["skip"] < p["lookback"] and p["value_window"] < p["value_lag"],
+               basket=True, overlays=False, prior="strong"),
+        Family("xs_funding_carry", xsection.xs_funding_carry,
+               {"top": [0.34], "mode": MODES, "rebalance": [7], "smooth": [7]},
+               "Crypto carry : long funding faible, short funding élevé", timeframes=("1d",),
+               basket=True, overlays=False, prior="medium"),
+    ]
+}
+
+
+def is_basket_family(family: str) -> bool:
+    return family == POOLED or family in PREREG_FAMILIES or (family in FAMILIES and FAMILIES[family].basket)
+
+
+def weights_for(family: str, ds, params: dict) -> pd.DataFrame:
+    """Poids par membre de n'importe quelle famille de panier (exploratoire, groupée ou réservée)."""
+    if family == POOLED:
+        return pooled_weights(ds, params)
+    if family in PREREG_FAMILIES:
+        fam = PREREG_FAMILIES[family]
+        if not fam.valid(params):
+            raise ValueError(f"Paramètres invalides pour {family}: {params}")
+        return fam.fn(ds, **params)
+    return basket_weights(family, ds, params)
+
+
 def basket_weights(family: str, ds, params: dict) -> pd.DataFrame:
     """Poids par membre d'une famille cross-section (à la clôture de t, détenus en t+1)."""
     fam = FAMILIES[family]

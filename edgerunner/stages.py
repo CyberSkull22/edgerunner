@@ -76,9 +76,18 @@ class ForwardStages:
         stats["pruned"] = self.store.prune_watch_duplicates(now)
         if stats["pruned"]:
             self.store.log_event("info", "watch", f"Watchlist : {stats['pruned']} doublons de cellule écartés")
-        free = cfg.max_size - self.store.watch_count("watching")
         floor = self.s.prior_weight(cfg.min_prior)
         allowed = {n for n, f in FAMILIES.items() if self.s.prior_weight(f.prior) >= floor}
+        # Candidats entrés sous d'anciennes règles (actif devenu `role: signal`, famille sous
+        # `min_prior`) : jamais jugés, ils sont écartés et rendent leur place et leur α.
+        stale = [r["hyp_id"] for r in self.store.unjudged_watch()
+                 if not self._tradable(r["asset_key"])
+                 or (r["family"] not in allowed and r["verdict"] not in ("validated", "probation"))]
+        if stale:
+            stats["pruned"] += self.store.prune_watch(stale, now)
+            self.store.log_event("info", "watch", f"Watchlist : {len(stale)} candidats écartés "
+                                                  "(actif non tradable ou a priori trop faible), jamais jugés")
+        free = cfg.max_size - self.store.watch_count("watching")
         if free > 0:
             cands = [c for c in self.store.watch_candidates(cfg.min_dsr, free * 2, families=allowed)
                      if self._tradable(c["asset_key"])]
@@ -150,7 +159,8 @@ class ForwardStages:
         if isinstance(ds, xsection.BasketDataset):
             idx = df.index
             sub = dataclasses.replace(ds, df=df, closes=ds.closes.loc[idx], opens=ds.opens.loc[idx],
-                                      carry=None if ds.carry is None else ds.carry.loc[idx])
+                                      carry=None if ds.carry is None else ds.carry.loc[idx],
+                                      aux={k: v.loc[idx] for k, v in (ds.aux or {}).items()})
             bt = engine.backtest_hypothesis(hyp, sub, None, self.s, "basket")
             close = (1.0 + bt.returns).cumprod() * 100.0
             if anchor is not None:
@@ -238,7 +248,9 @@ class ForwardStages:
                       **self._paper_exec(hyp, df))
             if not state.marks:
                 continue
-            sharpe = paper_sharpe(state.n_bars, state.sum_r, state.sum_r2, book["ppy"])
+            # pas de Sharpe avant `min_bars` : annualisé sur quelques barres, ce n'est que du bruit
+            sharpe = (paper_sharpe(state.n_bars, state.sum_r, state.sum_r2, book["ppy"])
+                      if state.n_bars >= cfg.min_bars else None)
             verdict = paper_verdict(state.n_bars, sharpe, cfg)
             reason = "max_dd" if state.max_dd >= cfg.kill_drawdown else None
             self.store.record_paper_step(book["id"], state, sharpe, verdict, now, close_reason=reason)
