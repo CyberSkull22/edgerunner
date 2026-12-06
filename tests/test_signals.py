@@ -23,7 +23,8 @@ DF["open"] *= np.exp(np.random.default_rng(7).normal(0, 0.01, len(DF)))
 DF["high"] = np.maximum(DF["open"], DF["close"]) * 1.002
 DF["low"] = np.minimum(DF["open"], DF["close"]) * 0.998
 LEADER = make_ohlcv(720, seed=4, start="2018-12-20")
-CASES = [(name, p) for name, fam in FAMILIES.items() for p in all_params(fam)]
+CASES = [(name, p) for name, fam in FAMILIES.items() if not fam.basket for p in all_params(fam)]
+# familles cross-section (paniers) : mêmes garanties, testées dans test_xsection.py
 
 
 def _sig(name, df, p, leader=None):
@@ -57,7 +58,7 @@ def test_signal_contract_and_no_lookahead(name, params):
         pd.testing.assert_series_equal(full.iloc[: k + 1], pert.iloc[: k + 1], check_freq=False, check_names=False)
 
 
-@pytest.mark.parametrize("name", list(FAMILIES))
+@pytest.mark.parametrize("name", [n for n, f in FAMILIES.items() if not f.basket])
 def test_every_family_trades_sometimes(name):
     fam = FAMILIES[name]
     df = make_ohlcv(1500, seed=11, start="2015-01-01", freq="D") if name == "day_of_week" else make_ohlcv(1500, seed=11)

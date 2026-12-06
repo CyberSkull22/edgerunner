@@ -6,27 +6,30 @@ processus à n'importe quel moment et reprendre sans perte ni doublon.
 
 from __future__ import annotations
 
+import json
 import logging
 import multiprocessing
-import json
 import time
 import traceback
 import zlib
 from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeout
 from concurrent.futures.process import BrokenProcessPool
 from typing import Callable
 
 import numpy as np
-import pandas as pd
 
-from . import engine
-from .collector import TF_DELTA, Collector, build_sources
+from . import engine, xsection
+from .botfeed import BotFeedStage
+from .collector import Collector, build_sources
 from .config import Config
-from .evaluation import ann_sharpe, bh_cutoff, forward_metrics, rescale_dsr, robust_trial_variance, watch_verdict
-from .paper import BookState, closed_bars, paper_sharpe, paper_verdict, step_book
+from .evaluation import bh_cutoff, rescale_dsr, robust_trial_variance
+from .labops import METHODOLOGY, SHARPE_MAX, LabOps  # noqa: F401  (ré-exportés)
+from .prereg import PreregStage
 from .processing import DatasetCache
 from .research import ResearchEngine
-from .signals import FAMILIES, generate_signal, uses_close_execution
+from .signals import FAMILIES
+from .stages import ForwardStages
 from .storage import Store
 from .worker import init_worker, run_neff_tasks, run_tasks
 
@@ -44,11 +47,15 @@ NEFF_SAMPLE = 96
 NEFF_MODEL = "li_ji_powerlaw_v1"
 
 
+
 def _never() -> bool:
     return False
 
 
-class Pipeline:
+class Pipeline(ForwardStages, LabOps, PreregStage, BotFeedStage):
+    """Cycle de recherche. Étapes forward : stages.py ; opérations du labo : labops.py ;
+    piste confirmatoire pré-enregistrée : prereg.py."""
+
     def __init__(self, config: Config, store: Store | None = None, sources: dict | None = None,
                  clock: Callable[[], float] = time.time, sleep: Callable[[float], None] = time.sleep):
         self.config = config
@@ -58,7 +65,7 @@ class Pipeline:
         self.sources = sources if sources is not None else build_sources(config.sources, self.s.history_start)
         self.collector = Collector(self.store, self.sources, self.s, clock=clock, sleep=sleep)
         self._cache_size = self.s.dataset_cache_size or (len(config.assets) + 16)
-        self.cache = DatasetCache(self.store, maxsize=self._cache_size)
+        self.cache = DatasetCache(self.store, maxsize=self._cache_size, baskets={**self.s.baskets, **self.s.research_baskets})
         self.rng = np.random.default_rng(self.s.seed)
         self.research = ResearchEngine(self.store, self.rng, exploration=self.s.exploration)
         self.heartbeat: Callable[[str], None] = lambda stage: None
@@ -69,10 +76,19 @@ class Pipeline:
         self._pool_sizes: dict[tuple[str, str], int] = {}
         self._pool_key_cache: dict[tuple[str, str], list[str]] = {}
         self._neff: dict[tuple[str, str], tuple[float, int]] | None = None
+        self._cell_w: dict[tuple[str, str], float] = {}
+        self._prior_w: dict[str, float] = {}
         self._n_cells = self._count_cells()
+        self._carry_versions: dict[str, tuple] = {}
+        self._basket_versions: dict[str, tuple] = {}
         self._n_workers = self.s.n_workers()
         self._executor: ProcessPoolExecutor | None = None
         self._last_proposed = 0
+
+    # Délai max d'un aller-retour avec les workers. Un worker spawn peut rester figé au
+    # démarrage (vu sous Windows : CPU nul, aucune réponse) : sans délai, f.result() attend
+    # pour toujours et le runner 24/7 se fige avec lui.
+    POOL_TIMEOUT = 1800.0
 
     def close(self) -> None:
         """Arrête les process d'évaluation (le Store reste à fermer par l'appelant)."""
@@ -80,14 +96,42 @@ class Pipeline:
             self._executor.shutdown(wait=True, cancel_futures=True)
             self._executor = None
 
+    def _kill_pool(self) -> None:
+        """Tue les workers sans attendre (un worker figé ferait bloquer shutdown(wait=True))."""
+        ex, self._executor = self._executor, None
+        if ex is None:
+            return
+        for proc in list((getattr(ex, "_processes", None) or {}).values()):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        ex.shutdown(wait=False, cancel_futures=True)
+
+    def _gather(self, futures: list) -> list:
+        """Résultats dans l'ordre, avec une échéance globale ; au-delà : pool tué, BrokenProcessPool."""
+        deadline = time.monotonic() + self.POOL_TIMEOUT
+        out = []
+        try:
+            for f in futures:
+                out.append(f.result(timeout=max(0.0, deadline - time.monotonic())))
+        except FuturesTimeout:
+            self._kill_pool()
+            raise BrokenProcessPool(f"workers sans réponse après {self.POOL_TIMEOUT:.0f} s") from None
+        return out
+
     # ------------------------------------------------- univers & essais a priori
     def _asset_class(self, key: str) -> str:
+        if xsection.is_basket(key):
+            return "basket"
         if key in self._asset_classes:
             return self._asset_classes[key]
         row = self.store.get_asset(key)
         return row["asset_class"] if row else "default"
 
     def _tradable(self, key: str) -> bool:
+        if xsection.is_basket(key):
+            return key in self.s.baskets
         spec = self._specs.get(key)
         return spec is None or spec.tradable  # actif retiré de la config : on ne le condamne pas
 
@@ -98,8 +142,9 @@ class Pipeline:
             spec = self._specs.get(key)
             if spec is None:
                 keys = [a.key for a in self._specs.values() if a.key != key]
-            elif pool == "price":
-                keys = [a.key for a in self._specs.values() if a.key != key and a.kind == "price"]
+            elif pool == "price":  # role=research : historique long réservé à la piste pré-enregistrée
+                keys = [a.key for a in self._specs.values() if a.key != key and a.kind == "price"
+                        and a.role != "research"]
             else:
                 row = {"asset_class": spec.asset_class, "grp": spec.group, "symbol": spec.symbol, "key": spec.key}
                 keys = [a.key for a in self._specs.values()
@@ -204,7 +249,11 @@ class Pipeline:
                 n = min(self._n_workers, len(chunk))
                 futures = [self._pool().submit(run_neff_tasks, [chunk[j] for j in b])
                            for b in np.array_split(np.arange(len(chunk)), n) if len(b)]
-                outs = [o for f in futures for o in f.result()]
+                try:
+                    outs = [o for r in self._gather(futures) for o in r]
+                except BrokenProcessPool:
+                    self._executor = None
+                    raise
             else:
                 outs = [self._neff_local(t) for t in chunk]
             ok = [o for o in outs if o.get("ok")]
@@ -273,19 +322,43 @@ class Pipeline:
                                              f"{stats['requeued']} candidats remis en file")
         return stats
 
+    def _basket_has_carry(self, key: str) -> bool:
+        spec = self.s.baskets.get(key) or {}
+        return bool(self.s.fx_carry.get("enabled")) and bool(spec.get("classes")) and all(
+            c == "fx" for c in spec["classes"].values())
+
     def _count_cells(self) -> int:
-        """Nombre total de cellules testables (actif tradable × famille applicable) = m du BH."""
-        m = 0
+        """Nombre total de cellules testables (actif tradable × famille applicable) = m du BH.
+        Calcule aussi le poids a priori normalisé de chaque cellule (FDR pondéré)."""
+        cells: list[tuple[tuple[str, str], float]] = []
         for spec in self._specs.values():
             if not spec.tradable:
                 continue
+            row = {"asset_class": spec.asset_class, "timeframe": spec.timeframe}
             for fam in FAMILIES.values():
-                if not fam.supports(spec.timeframe):
+                if not fam.applies_to(row):
                     continue
                 if fam.needs_leader and self._pool_size(spec.key, fam.leader_pool) == 0:
                     continue
-                m += 1
-        return max(m, 1)
+                cells.append(((spec.key, fam.name), self.s.prior_weight(fam.prior)))
+        for key in self.s.baskets:
+            row = {"asset_class": "basket", "timeframe": key.rsplit(":", 1)[-1],
+                   "has_carry": self._basket_has_carry(key)}
+            for fam in FAMILIES.values():
+                if fam.applies_to(row):
+                    cells.append(((key, fam.name), self.s.prior_weight(fam.prior)))
+        mean_w = float(np.mean([w for _, w in cells])) if cells else 1.0
+        self._cell_w = {c: w / mean_w for c, w in cells}
+        self._prior_w = {cat: self.s.prior_weight(cat) / mean_w for cat in self.s.priors}
+        return max(len(cells), 1)
+
+    def cell_weight(self, key: str, family: str) -> float:
+        """Poids a priori normalisé de la cellule (moyenne 1 sur toutes les cellules)."""
+        w = self._cell_w.get((key, family))
+        if w is None:
+            fam = FAMILIES.get(family)
+            w = self._prior_w.get(fam.prior, 1.0) if fam else 1.0
+        return float(w)
 
     def _cell_trials(self, key: str, family: str) -> list[float]:
         ck = (key, family)
@@ -295,8 +368,10 @@ class Pipeline:
 
     # ------------------------------------------------------------- FDR global
     def _load_cells(self) -> dict[tuple[str, str], float]:
+        """p-values PONDÉRÉES (p / w) de chaque cellule : entrée du BH pondéré."""
         if self._cell_p is None:
-            self._cell_p = {c: 1.0 - d for c, d in self.store.cell_best_dsr().items() if self._tradable(c[0])}
+            self._cell_p = {c: min(1.0, (1.0 - d) / self.cell_weight(*c))
+                            for c, d in self.store.cell_best_dsr().items() if self._tradable(c[0])}
         return self._cell_p
 
     def _record_cell(self, res: dict) -> None:
@@ -304,22 +379,25 @@ class Pipeline:
             return
         cells = self._load_cells()
         ck = (res["asset_key"], res["family"])
-        cells[ck] = min(cells.get(ck, 1.0), 1.0 - float(res["dsr"]))
+        cells[ck] = min(cells.get(ck, 1.0), (1.0 - float(res["dsr"])) / self.cell_weight(*ck))
 
     def _apply_fdr(self, res: dict) -> None:
-        """Benjamini-Hochberg entre cellules sur p = 1 - DSR (le DSR a déjà corrigé la sélection
-        DANS la cellule). Un candidat qui ne passe pas le seuil global n'est pas un edge :
+        """Benjamini-Hochberg PONDÉRÉ entre cellules sur p = 1 - DSR (le DSR a déjà corrigé la
+        sélection DANS la cellule) : chaque p est divisé par le poids a priori de sa cellule
+        (moyenne 1), ce qui garde le FDR à q (Genovese et al. 2006). Un candidat qui ne passe pas le seuil global n'est pas un edge :
         s'il a tout passé par ailleurs (OOS compris), il part en PROBATION (suivi paper, seule
         la performance future tranchera) ; sinon il est rejeté."""
         if res["verdict"] not in ("validated", "probation", "rejected_oos") or res.get("dsr") is None:
             return
-        p = 1.0 - float(res["dsr"])
-        cells = dict(self._load_cells())
         ck = (res["asset_key"], res["family"])
+        w = self.cell_weight(*ck)
+        p = min(1.0, (1.0 - float(res["dsr"])) / w)
+        cells = dict(self._load_cells())
         cells[ck] = min(cells.get(ck, 1.0), p)
         cut = bh_cutoff(cells.values(), self.s.thresholds.fdr_q, max(self._n_cells, len(cells)))
         m = res["metrics"]
         m["bh_cutoff"] = cut
+        m["fdr_weight"] = w
         m.setdefault("checks", {})["fdr"] = p <= cut
         if p > cut:
             if res["verdict"] in ("validated", "probation"):
@@ -356,8 +434,12 @@ class Pipeline:
         row = self.cache._asset_row(key) if key else None
         if not row or not row.get("n_bars"):
             return None
-        return {"version": (row.get("last_bar"), row.get("n_bars"), row.get("last_fetch")),
+        meta = {"version": (row.get("last_bar"), row.get("n_bars"), row.get("last_fetch")),
                 "kind": row.get("kind") or "price"}
+        if key in self.s.baskets:  # le worker reconstruit le panier depuis ses membres
+            meta["kind"] = "basket"
+            meta["members"] = {k: m for k in self.s.baskets[key]["members"] if (m := self._meta(k))}
+        return meta
 
     def _task(self, hyp: dict, now: float) -> dict:
         return {"hyp": hyp, "asset_class": self._asset_class(hyp["asset_key"]),
@@ -393,10 +475,7 @@ class Pipeline:
         n = min(self._n_workers, len(tasks))
         blocks = [b for b in np.array_split(np.arange(len(tasks)), n) if len(b)]
         futures = [self._pool().submit(run_tasks, [tasks[i] for i in b]) for b in blocks]
-        out: list[dict] = []
-        for f in futures:
-            out.extend(f.result())
-        return out
+        return [o for r in self._gather(futures) for o in r]
 
     def _handle(self, hyp: dict, out: dict, stats: dict) -> None:
         if not out["ok"]:
@@ -480,211 +559,6 @@ class Pipeline:
     def evaluate_hypothesis(self, hyp: dict) -> dict:
         return self._evaluate(hyp)[0]
 
-    # ---------------------------------------------------------- revalidation
-    def revalidate(self, should_stop: StopFn = _never) -> dict:
-        """Ré-évalue les edges validés sur les nouvelles données (décroissance / forward test)."""
-        stats = {"revalidated": 0, "decayed": 0, "demoted": 0}
-        self._cell_srs.clear()
-        self._cell_p = None
-        self.cache.refresh()
-        older = self.clock() - self.s.revalidate_hours * 3600
-        th = self.s.thresholds
-        for row in self.store.results_for_revalidation(older):
-            if should_stop():
-                break
-            hyp = self.store.get_hypothesis(row["hyp_id"])
-            if hyp is None:
-                continue
-            try:
-                res, ds, bt = self._evaluate(hyp)
-            except Exception as e:
-                self.store.log_event("warning", "revalidate", f"{row['hyp_id']}: {e}")
-                continue
-            reg = self.store.get_registry_entry(hyp["id"]) or {}
-            frozen = reg.get("frozen_end") or row.get("frozen_end") or row.get("data_end")
-            res["frozen_end"] = frozen
-            if bt is not None and frozen:
-                fwd = forward_metrics(bt, pd.Timestamp(frozen), ds.ppy)
-                res["fwd_bars"] = fwd["fwd_bars"]
-                res["fwd_sharpe"] = fwd["fwd_sharpe"]
-                res["metrics"]["forward"] = fwd
-                if fwd["fwd_bars"] >= th.decay_min_bars and (fwd["fwd_sharpe"] or 0) < 0:
-                    res["verdict"] = "decayed"
-                    stats["decayed"] += 1
-            if res["verdict"] not in ("validated", "probation", "decayed"):
-                stats["demoted"] += 1
-            event = self.store.complete_hypothesis(hyp["id"], res, self.clock())
-            self._record_cell(res)
-            self._log_lifecycle(event, hyp, res)
-            stats["revalidated"] += 1
-        return stats
-
-    # ------------------------------------------------- watchlist forward-only
-    def watch_forward(self, should_stop: StopFn = _never) -> dict:
-        """Vrai test hors échantillon des quasi-edges : remplit la watchlist avec les meilleurs
-        recalés (DSR >= watchlist.min_dsr), figés à la fin des données qui ont servi à les
-        sélectionner, puis les juge sur les seules barres arrivées APRÈS (cf. watch_verdict)."""
-        cfg = self.s.watchlist
-        stats = {"added": 0, "pruned": 0, "checked": 0, "confirmed": 0, "failed": 0, "expired": 0}
-        if not cfg.enabled or cfg.max_size <= 0:
-            return stats
-        now = self.clock()
-        stats["pruned"] = self.store.prune_watch_duplicates(now)
-        if stats["pruned"]:
-            self.store.log_event("info", "watch", f"Watchlist : {stats['pruned']} doublons de cellule écartés")
-        free = cfg.max_size - self.store.watch_count("watching")
-        if free > 0:
-            cands = [c for c in self.store.watch_candidates(cfg.min_dsr, free * 2) if self._tradable(c["asset_key"])]
-            stats["added"] = self.store.add_watch(cands[:free], now)
-        n_watched = self.store.watch_count()
-        for row in self.store.watchlist(status="watching", limit=cfg.max_size * 2):
-            if should_stop():
-                break
-            ds = self.cache.get(row["asset_key"])
-            if ds is None:
-                continue
-            frozen = pd.Timestamp(row["frozen_end"])
-            n_fwd = int((ds.df.index > frozen).sum())
-            # rien de neuf à juger tant qu'aucun nouveau checkpoint n'est atteint
-            if row["checked_at"] is not None and n_fwd // cfg.min_bars <= row["checkpoint"]:
-                if n_fwd != row["fwd_bars"]:
-                    self.store.update_watch(row["hyp_id"], now, fwd_bars=n_fwd)
-                continue
-            hyp = self.store.get_hypothesis(row["hyp_id"])
-            if hyp is None:
-                continue
-            try:
-                ds, bt = self.backtest_hypothesis(hyp)
-            except Exception as e:
-                self.store.log_event("warning", "watch", f"{row['hyp_id']}: {type(e).__name__}: {e}")
-                continue
-            if bt is None:
-                continue
-            mask = bt.returns.index > frozen
-            fwd = bt.returns[mask].to_numpy()
-            pos = np.abs(bt.positions[mask].to_numpy()) > 0
-            holding = pos.sum() / max(int((bt.turnover[mask].to_numpy() > 1e-12).sum()), 1)
-            v = watch_verdict(fwd, n_watched, cfg.min_bars, cfg.max_bars, cfg.alpha, holding)
-            seg = fwd[: v["checkpoint"] * cfg.min_bars]
-            fsr = ann_sharpe(seg, ds.ppy) if len(seg) > 5 else None
-            final = v["status"] != "watching"
-            self.store.update_watch(row["hyp_id"], now, status=v["status"], fwd_bars=v["fwd_bars"],
-                                    fwd_sharpe=fsr, fwd_t=v["fwd_t"], z_required=v["z_required"],
-                                    checkpoint=v["checkpoint"], decided_at=now if final else None)
-            stats["checked"] += 1
-            if final:
-                stats[v["status"]] += 1
-                t = v["fwd_t"] or 0.0
-                msg = (f"{self._desc(hyp)} t={t:.2f} (exigé {v['z_required']:.2f}) sur "
-                       f"{v['checkpoint'] * cfg.min_bars} barres forward")
-                if v["status"] == "confirmed":
-                    self.store.log_event("info", "watch", f"CONFIRMÉ hors échantillon: {msg}")
-                else:
-                    self.store.log_event("info", "watch", f"Watchlist {v['status']}: {msg}")
-        return stats
-
-    # ---------------------------------------------------------- paper trading
-    def _paper_inputs(self, hyp: dict):
-        """(close clôturé, signal, ppy, timeframe) sur les seules barres terminées, ou None."""
-        ds = self.cache.get(hyp["asset_key"])
-        if ds is None or len(ds) < 2:
-            return None
-        asset = self.store.get_asset(hyp["asset_key"]) or {}
-        df = closed_bars(ds.df, TF_DELTA.get(asset.get("timeframe") or ""), self.clock())
-        if len(df) < 2:
-            return None
-        leader = None
-        if hyp.get("leader_key"):
-            lds = self.cache.get(hyp["leader_key"])
-            leader = lds.df if lds is not None else None
-        sig = generate_signal(hyp["family"], df, hyp["params"], leader=leader)
-        return df["close"], sig, ds.ppy, df
-
-    def _paper_exec(self, hyp: dict, df: pd.DataFrame) -> dict:
-        """Mêmes conventions d'exécution et de coûts que le backtest."""
-        cls = self._asset_class(hyp["asset_key"])
-        nxt = self.s.execution == "next_open" and not uses_close_execution(hyp["family"], hyp["params"])
-        return {"open_": df["open"] if nxt else None, "short_cost_annual_bps": self.s.short_cost_for(cls)}
-
-    def paper_trade(self, should_stop: StopFn = _never) -> dict:
-        """Étape paper : ouvre un portefeuille pour chaque edge validé vivant, puis joue
-        les nouvelles barres clôturées de tous les portefeuilles ouverts."""
-        cfg = self.s.paper
-        stats = {"opened": 0, "advanced": 0, "bars": 0, "closed": 0, "pruned": 0}
-        if not cfg.enabled:
-            return stats
-        now = self.clock()
-        stats["pruned"] = self.store.prune_paper_duplicates(now)
-        if stats["pruned"]:
-            self.store.log_event("info", "paper", f"Paper : {stats['pruned']} doublons de cellule (probation) clos")
-        for reg in self.store.edges_to_paper():
-            if should_stop():
-                return stats
-            hyp = self.store.get_hypothesis(reg["hyp_id"])
-            inputs = self._paper_inputs(hyp) if hyp else None
-            if inputs is None:
-                continue
-            close, sig, ppy, _ = inputs
-            ts = close.index[-1]
-            v = sig.get(ts)
-            pos = float(np.clip(v, -1.0, 1.0)) if v is not None and pd.notna(v) else 0.0
-            cost_bps = self.s.cost_for(self._asset_class(hyp["asset_key"]))
-            book = self.store.open_paper_book(
-                hyp["id"], int(reg.get("deaths") or 0), hyp["asset_key"], hyp["family"], ts.isoformat(),
-                float(close.iloc[-1]), pos, cost_bps, ppy, abs(pos) * cost_bps / 1e4, now)
-            if book is not None:
-                stats["opened"] += 1
-                self.store.log_event("info", "paper", f"Paper ouvert: {self._desc(hyp)} "
-                                                      f"position={pos:+.2f} @ {close.iloc[-1]:.6g}")
-        for book in self.store.open_paper_books():
-            if should_stop():
-                break
-            hyp = self.store.get_hypothesis(book["hyp_id"])
-            if (hyp is None or book["edge_status"] not in ("alive", "probation")
-                    or (book["edge_deaths"] or 0) != book["edge_gen"]):
-                self.store.close_paper_book(book["id"], "edge_dead", now)
-                stats["closed"] += 1
-                if hyp is not None:
-                    self.store.log_event("warning", "paper", f"Paper clôturé (edge mort): {self._desc(hyp)} "
-                                                             f"rend={book['equity'] - 1:+.2%} sur {book['n_bars']} barres")
-                continue
-            last_bar = pd.Timestamp(book["last_bar"])
-            try:
-                ds = self.cache.get(hyp["asset_key"])
-                if ds is None or not (ds.df.index > last_bar).any():
-                    continue
-                inputs = self._paper_inputs(hyp)
-            except Exception as e:
-                self.store.log_event("warning", "paper", f"{hyp['id']}: {type(e).__name__}: {e}")
-                continue
-            if inputs is None:
-                continue
-            close, sig, _, df = inputs
-            state = BookState(last_bar=last_bar, last_close=book["last_close"], position=book["position"],
-                              equity=book["equity"], peak=book["peak"], max_dd=book["max_dd"],
-                              n_bars=book["n_bars"], n_trades=book["n_trades"], sum_r=book["sum_r"],
-                              sum_r2=book["sum_r2"], prev_position=book.get("prev_position"))
-            step_book(state, close, sig, book["cost_bps"], cfg.kill_drawdown, ppy=book["ppy"],
-                      **self._paper_exec(hyp, df))
-            if not state.marks:
-                continue
-            sharpe = paper_sharpe(state.n_bars, state.sum_r, state.sum_r2, book["ppy"])
-            verdict = paper_verdict(state.n_bars, sharpe, cfg)
-            reason = "max_dd" if state.max_dd >= cfg.kill_drawdown else None
-            self.store.record_paper_step(book["id"], state, sharpe, verdict, now, close_reason=reason)
-            stats["advanced"] += 1
-            stats["bars"] += len(state.marks)
-            fs = f"{sharpe:.2f}" if sharpe is not None else "—"
-            if reason:
-                stats["closed"] += 1
-                self.store.log_event("warning", "paper", f"Paper coupé (drawdown {state.max_dd:.1%}): "
-                                                         f"{self._desc(hyp)} SR paper={fs}")
-            elif verdict != book["verdict"] and verdict != "warming":
-                self.store.log_event("info" if verdict == "passing" else "warning", "paper",
-                                     f"Paper {verdict}: {self._desc(hyp)} SR paper={fs} "
-                                     f"rend={state.equity - 1:+.2%} sur {state.n_bars} barres")
-        return stats
-
     @staticmethod
     def _desc(hyp: dict) -> str:
         desc = f"{hyp['asset_key']} {hyp['family']} {hyp['params']}"
@@ -721,16 +595,23 @@ class Pipeline:
     def run_cycle(self, should_stop: StopFn = _never) -> dict:
         t0 = self.clock()
         out: dict = {"started_at": t0}
+        mig = self.migrate_methodology()
+        if mig:
+            out["migration"] = mig
         self.heartbeat("collect")
         out["collect"] = self.collector.collect(self.config.assets, should_stop, on_progress=self.heartbeat)
         self.cache.refresh()
+        out["carry"] = self._enrich_carry()
+        out["baskets"] = self._sync_baskets()
         if should_stop():
             return out
 
         self.heartbeat("research")
         pending = self.store.hypothesis_counts().get("pending", 0)
         inserted = 0
-        if pending < self.s.max_pending:
+        if not self.s.explore:
+            out["research"] = {"proposed": 0, "pending_before": pending, "explore": False}
+        elif pending < self.s.max_pending:
             specs = {a.key: a for a in self.config.assets}
             leaders = self.store.eligible_assets(min(self.s.min_bars, SIGNAL_MIN_BARS), keys=list(specs))
             for row in leaders:  # rôle / type / cibles autorisées viennent de la config courante
@@ -739,11 +620,26 @@ class Pipeline:
             # une série « signal » (VIX, FRED, COT, funding…) n'est qu'un leader / une feature :
             # il lui suffit de SIGNAL_MIN_BARS points (COT hebdomadaire) ; les cibles tradables,
             # elles, doivent avoir min_bars barres
-            leaders = [r for r in leaders if r["role"] == "signal" or (r["n_bars"] or 0) >= self.s.min_bars]
-            eligible = [r for r in leaders if r["role"] == "trade"]
-            proposals = self.research.propose(eligible, self.s.hypotheses_per_cycle, leaders=leaders)
-            inserted = self.store.insert_hypotheses(proposals, self.clock())
-        out["research"] = {"proposed": inserted, "pending_before": pending}
+            leaders = [r for r in leaders if r["role"] != "research"
+                       and (r["role"] == "signal" or (r["n_bars"] or 0) >= self.s.min_bars)]
+            eligible = [r for r in leaders if r["role"] == "trade"] + self._basket_rows()
+            sig = f"{METHODOLOGY}|{self._n_cells}|{len(eligible)}|{len(leaders)}"
+            ex = self.store.get_kv("space_exhausted") or {}
+            now = self.clock()
+            if ex.get("sig") == sig and now - float(ex.get("at", 0)) < self.s.exhausted_recheck_hours * 3600:
+                out["research"] = {"proposed": 0, "pending_before": pending, "exhausted": True}
+            else:
+                proposals = self.research.propose(eligible, self.s.hypotheses_per_cycle, leaders=leaders)
+                inserted = self.store.insert_hypotheses(proposals, now)
+                if inserted < self.s.exhausted_min_new:
+                    if ex.get("sig") != sig:
+                        self.store.log_event("info", "research",
+                                             f"Espace de recherche épuisé ({inserted} hypothèses nouvelles) : "
+                                             f"veille, nouvel essai dans {self.s.exhausted_recheck_hours:g} h")
+                    self.store.set_kv("space_exhausted", {"sig": sig, "at": now, "last_new": inserted})
+                elif ex:
+                    self.store.set_kv("space_exhausted", None)
+        out.setdefault("research", {"proposed": inserted, "pending_before": pending})
         self._last_proposed = inserted
         if should_stop():
             return out
@@ -764,12 +660,28 @@ class Pipeline:
         out["watch"] = self.watch_forward(should_stop)
         if should_stop():
             return out
+        self.heartbeat("prereg")
+        out["prereg"] = self.prereg_step(should_stop)
+        if should_stop():
+            return out
         self.heartbeat("paper")
         out["paper"] = self.paper_trade(should_stop)
+        if should_stop():
+            return out
+        self.heartbeat("bot")
+        out["bot"] = self.bot_feed(should_stop)
+        if not should_stop():
+            out["lab"] = self.refresh_lab()
         out["duration_s"] = round(self.clock() - t0, 3)
         out["cache"] = {"hits": self.cache.hits, "misses": self.cache.misses}
         self.store.set_kv("last_cycle", out)
         return out
+
+    def idle_delay(self) -> float:
+        """Attente entre deux cycles sans travail : longue quand l'espace de recherche est épuisé
+        (il ne reste que collecte, revalidation, watchlist et paper, au rythme des données)."""
+        ex = self.store.get_kv("space_exhausted")
+        return float(self.s.exhausted_sleep_seconds if ex or not self.s.explore else self.s.idle_sleep_seconds)
 
     def has_more_work(self) -> bool:
         """Vrai s'il faut enchaîner un cycle tout de suite :
@@ -777,9 +689,9 @@ class Pipeline:
         - le dernier cycle a encore trouvé des hypothèses nouvelles (espace non épuisé).
         Avant ce correctif, le runner dormait idle_sleep (120 s) entre chaque lot de 400
         hypothèses alors que l'espace de recherche était loin d'être épuisé."""
-        if self.store.claimable_count(self.clock()) > 0:
+        if self.store.has_claimable(self.clock()):
             return True
-        return self._last_proposed > 0
+        return self._last_proposed >= max(1, self.s.exhausted_min_new)
 
     has_backlog = has_more_work  # compat
 

@@ -181,3 +181,19 @@ def test_multi_timeframe_universe(make_pipeline):
     assert any(k.endswith(":4h") for k in tfs) and any(k.endswith(":1d") for k in tfs)
     fams_4h = {r[0] for r in p.store.conn.execute("SELECT family FROM hypotheses WHERE asset_key LIKE '%:4h'")}
     assert "turn_of_month" not in fams_4h and "day_of_week" not in fams_4h
+
+
+def test_hung_workers_time_out_instead_of_blocking_forever(make_pipeline):
+    """Un worker figé ne doit pas geler le runner : échéance, pool tué, erreur rattrapable."""
+    import time
+    from concurrent.futures.process import BrokenProcessPool
+
+    import pytest
+    p = make_pipeline(workers=2)
+    p.POOL_TIMEOUT = 2.0
+    t0 = time.monotonic()
+    futures = [p._pool().submit(time.sleep, 60)]
+    with pytest.raises(BrokenProcessPool):
+        p._gather(futures)
+    assert time.monotonic() - t0 < 30 and p._executor is None
+    p.close()

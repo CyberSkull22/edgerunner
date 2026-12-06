@@ -9,12 +9,14 @@ Contrat (vérifié par les tests) :
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
 import pandas as pd
 from pandas.tseries.offsets import BDay
+
+from . import xsection
 
 SignalFn = Callable[..., pd.Series]
 
@@ -35,6 +37,20 @@ class Family:
     # Signal purement calendaire (aucune information de prix) : connu à l'avance, donc
     # exécutable au close de t (ordre MOC) même en mode d'exécution next_open.
     calendar: bool = False
+    # Famille cross-section : s'applique à un PANIER (cf. xsection.py), renvoie des poids par membre.
+    basket: bool = False
+    overlays: bool = True             # filtres / dimensionnement (trend200, voltarget…) applicables
+    requires: tuple[str, ...] = ()    # données requises de l'actif (ex. "carry")
+    # Catégorie d'a priori économique (pondération du FDR global, cf. Settings.priors)
+    prior: str = "medium"
+
+    def applies_to(self, asset: dict) -> bool:
+        """La famille peut-elle viser cet actif (panier ou non, timeframe, données requises) ?"""
+        if self.basket != (asset.get("asset_class") == "basket"):
+            return False
+        if not self.supports(asset.get("timeframe") or "1d"):
+            return False
+        return all(asset.get(f"has_{r}") for r in self.requires)
 
     def valid(self, params: dict) -> bool:
         return self.constraint is None or self.constraint(params)
@@ -46,6 +62,8 @@ class Family:
         for _ in range(max_tries):
             p = {k: v[int(rng.integers(len(v)))] for k, v in self.grid.items()}
             p = {k: (v.item() if hasattr(v, "item") else v) for k, v in p.items()}
+            if self.valid(p) and not self.overlays:
+                return p
             if self.valid(p):
                 # overlays : clé omise quand None -> les hypothèses « nues » gardent leur ID historique
                 for k, choices in OVERLAYS.items():
@@ -64,7 +82,7 @@ class Family:
     def grid_size(self) -> int:
         """Taille de l'espace de paramètres, overlays compris (borne supérieure : les
         contraintes de validité ne sont pas décomptées)."""
-        return self.base_grid_size() * overlay_count()
+        return self.base_grid_size() * (overlay_count() if self.overlays else 1)
 
     def supports(self, timeframe: str) -> bool:
         return self.timeframes is None or timeframe in self.timeframes
@@ -394,32 +412,32 @@ FAMILIES: dict[str, Family] = {
     f.name: f
     for f in [
         Family("tsmom", tsmom, {"lookback": [1, 3, 5, 10, 20, 40, 60, 120, 250], "mode": MODES},
-               "Momentum série temporelle : signe du rendement sur N barres"),
+               "Momentum série temporelle : signe du rendement sur N barres", prior="strong"),
         Family("sma_cross", sma_cross, {"fast": [5, 10, 20, 50], "slow": [30, 50, 100, 200], "mode": MODES},
                "Croisement de moyennes mobiles", constraint=lambda p: p["fast"] * 2 <= p["slow"]),
         Family("zscore_reversion", zscore_reversion,
                {"window": [5, 10, 20, 50], "entry": [1.0, 1.5, 2.0, 2.5], "mode": MODES},
-               "Retour à la moyenne sur z-score (entrée ±k, sortie à 0)"),
+               "Retour à la moyenne sur z-score (entrée ±k, sortie à 0)", prior="weak"),
         Family("donchian_breakout", donchian_breakout, {"window": [10, 20, 55, 100, 200], "mode": MODES},
                "Cassure de canal de Donchian (sortie sur demi-canal)"),
         Family("rsi_reversion", rsi_reversion, {"window": [2, 3, 5, 14], "low": [5, 10, 20, 30], "mode": MODES},
-               "Retour à la moyenne RSI (sortie à 50)"),
+               "Retour à la moyenne RSI (sortie à 50)", prior="weak"),
         Family("short_term_reversal", short_term_reversal, {"lookback": [1, 2, 3, 5], "mode": MODES},
                "Retournement court terme"),
         Family("day_of_week", day_of_week, {"day": [0, 1, 2, 3, 4, 5, 6], "direction": [1, -1]},
                "Saisonnalité jour de la semaine", timeframes=("1d",),
                asset_constraint=lambda p, a: p["day"] <= 4 or a.get("asset_class") == "crypto",
-               calendar=True),
+               calendar=True, prior="weak"),
         Family("turn_of_month", turn_of_month, {"before": [1, 2, 3, 4], "after": [1, 2, 3, 4]},
                "Effet tournant du mois", timeframes=("1d",), calendar=True),
         Family("vol_regime", vol_regime, {"window": [10, 20, 60], "regime": ["long_low_vol", "long_high_vol"]},
-               "Exposition conditionnée au régime de volatilité"),
+               "Exposition conditionnée au régime de volatilité", prior="weak"),
         Family("trend_low_vol", trend_low_vol, {"lookback": [10, 20, 60, 120], "window": [10, 20, 60]},
-               "Momentum actif seulement en volatilité basse"),
+               "Momentum actif seulement en volatilité basse", prior="strong"),
         Family("gap_reversion", gap_reversion,
                {"k": [0.5, 1.0, 1.5, 2.0], "hold": [1, 3, 5], "mode": MODES},
                "Fade des gaps de nuit (ouverture vs clôture précédente, en écarts-types)",
-               timeframes=("1d",), asset_constraint=lambda p, a: a.get("asset_class") != "crypto"),
+               timeframes=("1d",), asset_constraint=lambda p, a: a.get("asset_class") != "crypto", prior="weak"),
         Family("high_proximity", high_proximity,
                {"window": [60, 120, 250], "threshold": [0.9, 0.95, 0.98], "mode": MODES},
                "Proximité du plus haut / plus bas sur N barres (ancrage, George & Hwang)"),
@@ -427,7 +445,7 @@ FAMILIES: dict[str, Family] = {
                {"window": [10, 20, 50], "k": [1.0, 1.5, 2.0, 3.0], "mode": MODES},
                "Cassure de canal de Keltner (EMA ± k·ATR), sortie sur l'EMA"),
         Family("month_of_year", month_of_year, {"month": list(range(1, 13)), "direction": [1, -1]},
-               "Saisonnalité mois de l'année", timeframes=("1d",), calendar=True),
+               "Saisonnalité mois de l'année", timeframes=("1d",), calendar=True, prior="weak"),
         Family("lead_lag", lead_lag, {"lookback": [1, 2, 5, 20], "direction": [1, -1]},
                "Signal issu d'un autre actif (leader) décalé", needs_leader=True),
         Family("feature_regime", feature_regime,
@@ -441,12 +459,88 @@ FAMILIES: dict[str, Family] = {
         Family("feature_trend", feature_trend, {"lookback": [1, 5, 20, 60], "direction": [1, -1]},
                "Variation d'une série externe sur N barres",
                needs_leader=True, leader_pool="signal"),
+        # ---- cross-section : un panier d'actifs, poids par membre (cf. xsection.py)
+        Family("xs_momentum", xsection.xs_momentum,
+               {"lookback": [21, 63, 126, 252], "skip": [0, 21], "top": [0.2, 0.34, 0.5], "mode": MODES,
+                "rebalance": [5, 21]},
+               "Momentum relatif : long les gagnants du panier (short les perdants)", timeframes=("1d",),
+               constraint=lambda p: p["skip"] < p["lookback"], basket=True, overlays=False, prior="strong"),
+        Family("xs_trend", xsection.xs_trend,
+               {"lookback": [21, 63, 126, 252], "mode": MODES, "weighting": ["equal", "inv_vol"],
+                "rebalance": [5, 21]},
+               "Trend diversifié : chaque membre selon le signe de son rendement, poids égaux ou 1/vol",
+               timeframes=("1d",), basket=True, overlays=False, prior="strong"),
+        Family("xs_lowvol", xsection.xs_lowvol,
+               {"window": [21, 63, 126, 252], "top": [0.2, 0.34, 0.5], "mode": MODES, "rebalance": [5, 21]},
+               "Anomalie low-vol : long les membres les moins volatils", timeframes=("1d",),
+               basket=True, overlays=False, prior="strong"),
+        Family("xs_carry", xsection.xs_carry,
+               {"top": [0.2, 0.34, 0.5], "mode": MODES, "rebalance": [5, 21], "smooth": [1, 21]},
+               "Carry : long les portages élevés (différentiel de taux), short les faibles",
+               timeframes=("1d",), basket=True, overlays=False, requires=("carry",), prior="strong"),
+        Family("xs_reversal", xsection.xs_reversal,
+               {"lookback": [1, 5, 10, 21], "top": [0.2, 0.34, 0.5], "mode": MODES, "rebalance": [1, 5]},
+               "Retournement relatif court terme : long les perdants récents du panier",
+               timeframes=("1d",), basket=True, overlays=False),
     ]
 }
 
 
+# Familles de panier RÉSERVÉES à la piste pré-enregistrée : hors de FAMILIES, donc invisibles de la
+# recherche exploratoire, du FDR global (m des cellules inchangé) et du golden master.
+PREREG_FAMILIES: dict[str, Family] = {
+    f.name: f
+    for f in [
+        Family("xs_trend_blend", xsection.xs_trend_blend,
+               {"lookbacks": [[21, 63, 252]], "weighting": ["inv_vol"], "mode": MODES, "rebalance": [5]},
+               "Trend multi-vitesses : moyenne des signes sur plusieurs horizons", timeframes=("1d",),
+               constraint=lambda p: isinstance(p.get("lookbacks"), (list, tuple)) and len(p["lookbacks"]) >= 1
+               and all(int(x) > 0 for x in p["lookbacks"]),
+               basket=True, overlays=False, prior="strong"),
+        Family("xs_valmom", xsection.xs_valmom,
+               {"lookback": [252], "skip": [21], "value_lag": [1260], "value_window": [252], "top": [0.34],
+                "mode": MODES, "rebalance": [21]},
+               "Value (renversement 5 ans) + momentum 12-1, poids égaux", timeframes=("1d",),
+               constraint=lambda p: p["skip"] < p["lookback"] and p["value_window"] < p["value_lag"],
+               basket=True, overlays=False, prior="strong"),
+        Family("xs_funding_carry", xsection.xs_funding_carry,
+               {"top": [0.34], "mode": MODES, "rebalance": [7], "smooth": [7]},
+               "Crypto carry : long funding faible, short funding élevé", timeframes=("1d",),
+               basket=True, overlays=False, prior="medium"),
+    ]
+}
+
+
+def is_basket_family(family: str) -> bool:
+    return family == POOLED or family in PREREG_FAMILIES or (family in FAMILIES and FAMILIES[family].basket)
+
+
+def weights_for(family: str, ds, params: dict) -> pd.DataFrame:
+    """Poids par membre de n'importe quelle famille de panier (exploratoire, groupée ou réservée)."""
+    if family == POOLED:
+        return pooled_weights(ds, params)
+    if family in PREREG_FAMILIES:
+        fam = PREREG_FAMILIES[family]
+        if not fam.valid(params):
+            raise ValueError(f"Paramètres invalides pour {family}: {params}")
+        return fam.fn(ds, **params)
+    return basket_weights(family, ds, params)
+
+
+def basket_weights(family: str, ds, params: dict) -> pd.DataFrame:
+    """Poids par membre d'une famille cross-section (à la clôture de t, détenus en t+1)."""
+    fam = FAMILIES[family]
+    if not fam.basket:
+        raise ValueError(f"{family} n'est pas une famille de panier")
+    if not fam.valid(params):
+        raise ValueError(f"Paramètres invalides pour {family}: {params}")
+    return fam.fn(ds, **params)
+
+
 def generate_signal(family: str, df: pd.DataFrame, params: dict, leader: pd.DataFrame | None = None) -> pd.Series:
     fam = FAMILIES[family]
+    if fam.basket:
+        raise ValueError(f"{family} est une famille de panier : utiliser basket_weights")
     if not fam.valid(params):
         raise ValueError(f"Paramètres invalides pour {family}: {params}")
     base = {k: v for k, v in params.items() if k not in OVERLAYS}
@@ -459,3 +553,53 @@ def uses_close_execution(family: str, params: dict) -> bool:
     calendaire SANS overlay dépendant des prix."""
     fam = FAMILIES[family]
     return fam.calendar and params.get("filter") is None and params.get("sizing") is None
+
+
+# ------------------------------------------------------------ familles groupées (pooling)
+# Une famille MONO-ACTIF appliquée à tous les membres d'un panier, à poids égaux : on teste
+# « la famille marche-t-elle en moyenne sur ces actifs ? » en UN seul test, au lieu d'un test par
+# cellule (actif × famille). Réservée à la piste pré-enregistrée : elle n'est pas dans FAMILIES,
+# donc ni la recherche exploratoire, ni le FDR global, ni le golden master ne la voient.
+POOLED = "xs_pooled"
+# familles qui n'utilisent que close / open (le panier ne garde pas les plus hauts / plus bas)
+POOLABLE = ("tsmom", "sma_cross", "zscore_reversion", "rsi_reversion", "short_term_reversal",
+            "day_of_week", "turn_of_month", "month_of_year", "vol_regime", "trend_low_vol")
+
+
+def pooled_spec_error(params: dict) -> str | None:
+    """None si `params` = {"base": famille, **paramètres de la famille} est valide."""
+    base = params.get("base")
+    if base not in POOLABLE:
+        return f"base doit être l'une de {POOLABLE}"
+    fam = FAMILIES[base]
+    sub = {k: v for k, v in params.items() if k != "base"}
+    missing = set(fam.grid) - set(sub)
+    if missing:
+        return f"paramètres manquants pour {base}: {sorted(missing)}"
+    if not fam.valid(sub):
+        return f"paramètres invalides pour {base}"
+    return None
+
+
+def _member_frame(ds, key: str) -> pd.DataFrame:
+    c = ds.closes[key].dropna()
+    o = ds.opens[key].reindex(c.index).fillna(c)
+    return pd.DataFrame({"open": o, "close": c, "high": np.maximum(o, c), "low": np.minimum(o, c),
+                         "ret": c.pct_change(fill_method=None).fillna(0.0)})
+
+
+def pooled_weights(ds, params: dict) -> pd.DataFrame:
+    """Poids d'une famille groupée : signal de la famille de base sur chaque membre (sur ses
+    seules dates de cotation), divisé par le nombre de membres cotés ce jour-là."""
+    err = pooled_spec_error(params)
+    if err:
+        raise ValueError(f"{POOLED}: {err}")
+    sub = {k: v for k, v in params.items() if k != "base"}
+    sigs = {}
+    for k in ds.closes.columns:
+        m = _member_frame(ds, k)
+        if len(m) > 1:
+            sigs[k] = generate_signal(params["base"], m, sub).reindex(ds.closes.index)
+    sig = pd.DataFrame(sigs, index=ds.closes.index).reindex(columns=ds.closes.columns)
+    n = ds.closes.notna().sum(axis=1).replace(0, np.nan)
+    return sig.div(n, axis=0).where(ds.closes.notna()).fillna(0.0).clip(-1.0, 1.0)

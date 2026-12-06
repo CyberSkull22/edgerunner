@@ -46,14 +46,31 @@ def _first_params(fam):
     return fam.sample_params(__import__("numpy").random.default_rng(0))  # nouvelle famille
 
 
+def _basket():
+    from edgerunner.processing import Dataset, periods_per_year
+    from edgerunner.xsection import build_basket
+    members = {}
+    for i in range(6):
+        m = make_ohlcv(2500, seed=200 + i, phi=0.05 * (i - 2))
+        m["carry"] = 0.005 * (i - 3)
+        members[f"m{i}"] = Dataset(f"m{i}", m, periods_per_year(m.index), {})
+    return build_basket("basket:golden:1d", members, {f"m{i}": "equity_etf" for i in range(6)})
+
+
 def compute() -> dict:
     out = {}
     df = make_ohlcv(2500, seed=99, phi=0.1)
     leader = make_ohlcv(2500, seed=98)
+    basket = _basket()
     for name, fam in sorted(FAMILIES.items()):
         params = _first_params(fam)
-        sig = generate_signal(name, df, params, leader=leader if fam.needs_leader else None)
-        bt = run_backtest(df["close"], sig, 3)
+        if fam.basket:  # cross-section : panier synthétique de 6 membres (dont du carry)
+            from edgerunner.signals import basket_weights
+            from edgerunner.xsection import backtest_weights
+            bt = backtest_weights(basket, basket_weights(name, basket, params), lambda c: 3.0, lambda c: 0.0)
+        else:
+            sig = generate_signal(name, df, params, leader=leader if fam.needs_leader else None)
+            bt = run_backtest(df["close"], sig, 3)
         ev = evaluate(bt, 252, 25, None, Thresholds(), 0.3, 500)
         vals = {}
         for path in KEYS:

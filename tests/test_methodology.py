@@ -176,7 +176,8 @@ def _universe(symbols_trade, symbols_signal=()):
 def _cfg(make_config, tmp_path, sub, **kw):
     from edgerunner.config import load_config
     base = {"data_dir": str(tmp_path / sub), "seed": 3, "hypotheses_per_cycle": 150, "min_bars": 500,
-            "retry_base_delay": 0.0, "claim_chunk": 10, "eval_batch": 1000, "workers": 1}
+            "retry_base_delay": 0.0, "claim_chunk": 10, "eval_batch": 1000, "workers": 1,
+            "power_refresh_hours": 0, "explore": True}
     base.update(kw.pop("settings", {}))
     return load_config(overrides={"settings": base, "sources": {"synthetic": {}},
                                   "universe": kw.pop("universe")})
@@ -348,7 +349,9 @@ def test_watchlist_judges_only_bars_after_freeze(make_config):
     first = {r["hyp_id"]: r for r in p.store.watchlist(limit=100)}
     for hid, r in first.items():
         res = p.store.get_result(hid)
-        assert res["verdict"] in ("rejected", "rejected_oos") and r["frozen_end"] == res["data_end"]
+        # validés et probations y entrent aussi : leur OOS a servi de filtre, seul le forward les confirme
+        assert res["verdict"] in ("rejected", "rejected_oos", "validated", "probation")
+        assert r["frozen_end"] == res["data_end"]
         assert r["status"] == "watching" and r["fwd_bars"] == 0
 
     src.end = pd.Timestamp("2023-12-31", tz="UTC")

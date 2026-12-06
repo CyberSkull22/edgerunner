@@ -99,7 +99,7 @@ class ResearchEngine:
                 pools_cache[asset["key"]] = self._pools(asset, assets, leaders)
             pools = pools_cache[asset["key"]]
             # les familles à features ne sont proposées que si une série compatible existe
-            names = [f for f, fam in self.families.items() if fam.supports(asset["timeframe"])
+            names = [f for f, fam in self.families.items() if fam.applies_to(asset)
                      and not (fam.needs_leader and fam.leader_pool == "signal" and not pools["signal"])]
             if not names:
                 continue

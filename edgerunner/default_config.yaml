@@ -14,9 +14,13 @@ settings:
   overlap_bars: 5                 # barres re-téléchargées pour corriger la dernière barre partielle
 
   # Recherche
+  # Exploration aveugle COUPÉE : avec ~2 000 cellules, elle ne détecte qu'un Sharpe net ≈ 1,8
+  # (cf. `edgerunner lab`) et chaque hypothèse de plus relève la barre. La découverte passe par la
+  # piste pré-enregistrée (`preregistered`). `true` pour relancer la recherche exploratoire.
+  explore: false
   hypotheses_per_cycle: 400
   max_pending: 2000               # backpressure : on ne génère plus au-delà
-  eval_batch: 1000                # hypothèses évaluées max par cycle
+  eval_batch: 5000                # hypothèses évaluées max par cycle (gros lots : coût fixe du cycle amorti)
   claim_chunk: 25                 # taille des lots réservés (petit = arrêt rapide)
   workers: 0                      # process d'évaluation : 0 = auto (cœurs - 1, max 8), 1 = séquentiel
   dataset_cache_size: 0           # datasets gardés en mémoire : 0 = auto (tout l'univers)
@@ -26,6 +30,51 @@ settings:
   oos_fraction: 0.30              # derniers 30 % = out-of-sample
   min_bars: 500
   revalidate_hours: 24            # ré-évaluation des edges validés (détection de décroissance)
+
+  # Espace de recherche épuisé : quand un cycle trouve moins de `exhausted_min_new` hypothèses
+  # nouvelles, on arrête de tirer pendant `exhausted_recheck_hours` et le runner ne se réveille
+  # plus que toutes les `exhausted_sleep_seconds` (collecte, revalidation, watchlist, paper).
+  exhausted_min_new: 20
+  exhausted_recheck_hours: 6
+  exhausted_sleep_seconds: 1800
+  power_refresh_hours: 24         # analyse de puissance du labo (quel Sharpe est détectable)
+
+  # FDR global PONDÉRÉ (Genovese, Roeder & Wasserman 2006) : chaque cellule actif × famille reçoit
+  # un poids selon l'a priori économique de sa famille (Family.prior), normalisé à une moyenne de 1
+  # sur toutes les cellules. Le FDR reste contrôlé à q ; la puissance va aux hypothèses qui ont une
+  # raison d'exister (momentum, trend, carry, low-vol) plutôt qu'aux saisonnalités exotiques.
+  priors: {strong: 2.0, medium: 1.0, weak: 0.5}
+
+  # Carry FX : différentiel de taux courts (devise de base - devise de cotation) crédité chaque
+  # jour calendaire à la position FX. Taux = séries « signal » de l'univers (groupes fx_short_rates*).
+  fx_carry:
+    enabled: true
+    rates:
+      USD: "fred:DFF"
+      EUR: "fred:ECBDFR"
+      GBP: "fred:IUDSOIA"
+      JPY: "fred_monthly:IR3TIB01JPM156N"
+      AUD: "fred_monthly:IR3TIB01AUM156N"
+      CHF: "fred_monthly:IR3TIB01CHM156N"
+      CAD: "fred_monthly:IR3TIB01CAM156N"
+      NZD: "fred_monthly:IR3TIB01NZM156N"
+      MXN: "fred_monthly:IR3TIB01MXM156N"
+      ZAR: "fred_monthly:IR3TIB01ZAM156N"
+    # Taux des paires FX à historique long (role: research, FRED H.10 depuis 1971) : séries collectées
+    # depuis les années 1950 sous des sources à part, pour ne rien changer aux séries existantes.
+    # GBP : taux 3 mois OECD (1957) plutôt que SONIA (1997). JPY (2002), CHF et EUR (1999) n'ont pas
+    # d'historique gratuit plus long : ces paires entrent dans le carry à ces dates-là.
+    research_rates:
+      USD: "fred_long:DFF"
+      EUR: "fred_long:ECBDFR"
+      GBP: "fred_monthly_long:IR3TIB01GBM156N"
+      JPY: "fred_monthly_long:IR3TIB01JPM156N"
+      AUD: "fred_monthly_long:IR3TIB01AUM156N"
+      CHF: "fred_monthly_long:IR3TIB01CHM156N"
+      CAD: "fred_monthly_long:IR3TIB01CAM156N"
+      NZD: "fred_monthly_long:IR3TIB01NZM156N"
+      MXN: "fred_monthly_long:IR3TIB01MXM156N"
+      ZAR: "fred_monthly_long:IR3TIB01ZAM156N"
 
   # Robustesse runtime
   idle_sleep_seconds: 120
@@ -103,6 +152,44 @@ settings:
     min_bars: 120                 # un checkpoint toutes les 120 barres forward
     max_bars: 750                 # dernier checkpoint : sans confirmation -> 'expired'
     alpha: 0.05                   # risque global de fausse confirmation
+    min_prior: medium             # a priori minimal d'un quasi-edge (les familles 'weak' n'entrent plus)
+    prior_weighted: true          # Bonferroni pondéré : plus de α pour les familles à fort a priori
+
+  # Piste confirmatoire pré-enregistrée (hypothèses : section `preregistered` en fin de fichier).
+  # Pas de recherche -> pas de DSR ni de FDR sur ~2 000 cellules : un edge de Sharpe ~0,7 devient
+  # détectable sur l'historique, contre ~1,8 pour la recherche exploratoire.
+  prereg:
+    enabled: true
+    alpha_hist: 0.05              # Holm sur toutes les hypothèses jamais déclarées (unilatéral)
+    alpha_fwd: 0.05               # moitié : portefeuille équipondéré ; moitié : Bonferroni individuel
+    min_hist_bars: 750            # barres avec position avant le gel, sinon on attend les données
+    fwd_min_bars: 252             # un checkpoint forward par an
+    fwd_max_bars: 1260            # 5 ans sans confirmation -> 'expired'
+    fwd_procedure: graph          # graph : α recyclé portefeuille <-> hypothèses ; split : moitié / moitié
+    fwd_weighting: inv_vol        # portefeuille forward : inv_vol (vol historique) ou equal
+    # (procédure et pondération FIGÉES dès le premier checkpoint forward jugé : kv prereg_fwd_rules)
+    # A posteriori du Sharpe (dimensionnement du bot, pas un test) : a priori par thème
+    prior_sharpe: {momentum: 0.25, trend: 0.35, carry: 0.35, lowvol: 0.3, value: 0.25, seasonality: 0.1,
+                   portfolio: 0.4, default: 0.15}
+    prior_sd: 0.3
+    prepub_haircut: 0.5           # Sharpe avant publication rétréci de 50 % (McLean & Pontiff)
+    e_alpha: 0.05                 # alarme d'échec anytime-valid : e-value contre la prime >= 1/e_alpha
+
+  # Couche de sortie pour un bot : <data_dir>/bot/signals.json (positions cibles après la dernière
+  # clôture) + signals_history.jsonl. Live = confirmé en forward ; pilot = pré-enregistrée soutenue
+  # par l'historique, pas encore confirmée (pari pris tôt, taille réduite). `edgerunner bot`.
+  bot:
+    enabled: true
+    live_scale: 1.0
+    postpub: true                 # pré-enregistrée soutenue sur les barres postérieures à sa publication
+    postpub_scale: 0.5            # budget d'une unité post-publication
+    pilot: true                   # false : rien avant une confirmation forward
+    pilot_scale: 0.25             # budget d'un pilote relatif à une unité confirmée
+    pilot_max_fwd_loss: 0.15      # pilote coupé si son rendement depuis le gel passe sous -15 %
+    stale_days: 5                 # données plus vieilles : unité hors du livre
+    sizing: posterior             # budget × min(1, Sharpe a posteriori / posterior_ref) ; tiers : budget plein
+    posterior_ref: 0.5
+    e_exit: true                  # pari pris tôt coupé si l'e-process d'échec dépasse 1/prereg.e_alpha
 
 sources:
   yahoo:
@@ -118,6 +205,11 @@ sources:
     enabled: true
     min_interval: 1.0
     publication_lag_bdays: 1      # valeur du jour d utilisable au plus tôt à d+1 ouvré
+  fred_monthly:                   # séries MENSUELLES (OECD) : moyenne du mois, publiée bien après
+    type: fred
+    enabled: true
+    min_interval: 1.0
+    publication_lag_bdays: 45     # obs. datée du 1er du mois -> utilisable ~2 mois plus tard (prudent)
   cftc_cot:                       # publicreporting.cftc.gov (Socrata), rapport Legacy
     enabled: true
     min_interval: 1.0
@@ -129,6 +221,23 @@ sources:
     exchange: binanceusdm
     history_start: "2019-09-01"
     min_interval: 0.3
+  # --- historique long (role: research) : tests de la piste pré-enregistrée seulement ---
+  fred_long:                      # FRED depuis 1954 : changes H.10 (1971), taux courts USD
+    type: fred
+    enabled: true
+    min_interval: 1.0
+    publication_lag_bdays: 1
+    history_start: "1954-01-01"
+  fred_monthly_long:              # taux 3 mois OECD depuis 1956 (publication ~2 mois après)
+    type: fred
+    enabled: true
+    min_interval: 1.0
+    publication_lag_bdays: 45
+    history_start: "1954-01-01"
+  french:                         # Kenneth R. French Data Library : industries US quotidiennes depuis 1926
+    enabled: true
+    min_interval: 2.0
+    history_start: "1926-07-01"
   derived:                        # ratios / écarts de séries déjà collectées
     enabled: true
     default_source: yahoo
@@ -154,9 +263,12 @@ universe:
     asset_class: intl_etf
     timeframes: ["1d"]
     symbols: [EFA, EEM, EWJ, EWG, EWU, FXI, EWZ, INDA, EWY, EWT, EWA, EWC, EWW, EWS, EWH, EZA, EWP, EWQ]
+  # Actions individuelles : choisies AUJOURD'HUI parmi les gagnantes de la décennie (biais du
+  # survivant) -> information seulement, jamais tradées. L'exposition actions passe par les ETF.
   - group: us_equity
     source: yahoo
     asset_class: equity
+    role: signal
     timeframes: ["1d"]
     symbols: [AAPL, MSFT, NVDA, AMZN, GOOGL, META, TSLA, JPM, BAC, XOM, CVX, JNJ, PFE, UNH, WMT, KO, PG, HD, CAT, BA, NFLX, AMD, INTC, DIS]
   - group: bonds
@@ -265,6 +377,21 @@ universe:
     timeframes: ["1d"]
     # niveaux 5/10/30 ans, taux réel 5 ans, inflation anticipée 5 ans et 5y5y forward
     symbols: [DGS5, DGS10, DGS30, DFII5, T5YIE, T5YIFR]
+  - group: fx_short_rates           # taux courts par devise : carry FX (fx_carry) et features FX
+    source: fred
+    asset_class: short_rate
+    role: signal
+    timeframes: ["1d"]
+    targets: [fx]
+    symbols: [DFF, ECBDFR, IUDSOIA]
+  - group: fx_short_rates_monthly
+    source: fred_monthly
+    asset_class: short_rate
+    role: signal
+    timeframes: ["1d"]
+    targets: [fx]
+    symbols: [IR3TIB01JPM156N, IR3TIB01AUM156N, IR3TIB01CHM156N, IR3TIB01CAM156N, IR3TIB01NZM156N,
+              IR3TIB01MXM156N, IR3TIB01ZAM156N]
   - group: crypto_funding
     source: funding
     asset_class: funding
@@ -272,6 +399,43 @@ universe:
     timeframes: ["1d"]
     targets: [crypto]
     symbols: [BTC/USDT, ETH/USDT, SOL/USDT, BNB/USDT, XRP/USDT, ADA/USDT, DOGE/USDT, AVAX/USDT, LINK/USDT, DOT/USDT, LTC/USDT, TRX/USDT]
+  # ------------------------------------------------------------------------------
+  # Historique long (role: research) : jamais tradé, jamais cible de la recherche exploratoire ni
+  # leader. Sert aux tests historiques et post-publication de la piste pré-enregistrée, dont la
+  # puissance croît avec √années. Le bot trade la jumelle ETF / Yahoo (`trade_as`).
+  # ------------------------------------------------------------------------------
+  - group: fx_long                  # FRED H.10 (fixing de midi à New York), même sens que Yahoo
+    source: fred_long
+    asset_class: fx
+    kind: price
+    role: research
+    timeframes: ["1d"]
+    symbols: [DEXUSEU, DEXUSUK, DEXJPUS, DEXUSAL, DEXSZUS, DEXCAUS, DEXUSNZ, DEXMXUS, DEXSFUS]
+  - group: fx_rates_long
+    source: fred_long
+    asset_class: short_rate
+    role: research
+    timeframes: ["1d"]
+    symbols: [DFF, ECBDFR]
+  - group: fx_rates_monthly_long
+    source: fred_monthly_long
+    asset_class: short_rate
+    role: research
+    timeframes: ["1d"]
+    symbols: [IR3TIB01GBM156N, IR3TIB01JPM156N, IR3TIB01AUM156N, IR3TIB01CHM156N, IR3TIB01CAM156N,
+              IR3TIB01NZM156N, IR3TIB01MXM156N, IR3TIB01ZAM156N]
+  - group: industries_long          # 12 industries US pondérées par la capitalisation (CRSP)
+    source: french
+    asset_class: sector_etf         # mêmes coûts que les ETF sectoriels qui les tradent
+    kind: price
+    role: research
+    timeframes: ["1d"]
+    symbols: ["12_Industry_Portfolios_daily/NoDur", "12_Industry_Portfolios_daily/Durbl",
+              "12_Industry_Portfolios_daily/Manuf", "12_Industry_Portfolios_daily/Enrgy",
+              "12_Industry_Portfolios_daily/Chems", "12_Industry_Portfolios_daily/BusEq",
+              "12_Industry_Portfolios_daily/Telcm", "12_Industry_Portfolios_daily/Utils",
+              "12_Industry_Portfolios_daily/Shops", "12_Industry_Portfolios_daily/Hlth",
+              "12_Industry_Portfolios_daily/Money", "12_Industry_Portfolios_daily/Other"]
   - group: cot_positioning
     source: cftc_cot
     asset_class: cot
@@ -310,3 +474,177 @@ universe:
       - {symbol: "122741", targets: ["USDZAR=X"]}                   # rand
       - {symbol: "1170E1", targets: [equity_etf, sector_etf]}       # futures VIX
       - {symbol: "133741", targets: [BTC/USDT]}                     # bitcoin CME
+
+# ------------------------------------------------------------------------------
+# Paniers cross-section : chaque panier est traité comme un instrument dont les familles xs_*
+# choisissent les poids (momentum relatif, trend diversifié, low-vol, carry, retournement).
+# Membres = actifs tradables du timeframe, par groupe et/ou symbole.
+# ------------------------------------------------------------------------------
+baskets:
+  - {name: sectors, groups: [sector_etf]}
+  - {name: countries, groups: [intl_etf]}
+  - {name: us_styles, groups: [us_index_etf, factor_etf]}
+  - {name: bonds, groups: [bonds]}
+  - {name: commodities, groups: [commodity_etf]}
+  - {name: fx, groups: [fx]}
+  - name: crypto
+    groups: [crypto]
+    aux: {funding: "funding:{symbol}:{timeframe}"}   # funding des perpétuels (crypto carry)
+  - name: multi_asset               # allocation tactique : une jambe par grande classe
+    symbols: [SPY, IWM, EFA, EEM, TLT, IEF, LQD, HYG, TIP, GLD, DBC, USO]
+  # Paniers « recherche » (membres role: research, historique long) : piste pré-enregistrée seulement
+  - {name: fx_long, groups: [fx_long], research: true}
+  - {name: industries_long, groups: [industries_long], research: true}
+
+# ---------------------------------------------------------------------------------------------
+# Hypothèses PRÉ-ENREGISTRÉES (piste confirmatoire). Règles :
+#  * paramètres canoniques de la littérature, choisis SANS regarder les résultats de la base ;
+#  * toute hypothèse déclarée compte pour toujours dans la correction (Holm / Bonferroni), même
+#    retirée : modifier une ligne crée une NOUVELLE hypothèse et retire l'ancienne. Bricoler la
+#    liste après avoir vu les résultats rend donc la barre plus haute, jamais plus basse ;
+#  * gel à la première date où l'actif a assez d'historique : le test historique ne porte que sur
+#    les barres <= gel (calculé une fois), le test forward que sur les barres postérieures.
+# test: mean  -> rendement net moyen > 0 (t-stat Newey-West) ; stratégies long/short.
+# test: alpha -> intercept vs le benchmark (panier équipondéré / buy & hold) > 0 ; long-only.
+preregistered:
+  - name: mom_sectors
+    asset: "basket:sectors:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum d'industries 12-1 (Moskowitz & Grinblatt 1999)"
+    published: "1999-08"
+  - name: mom_countries
+    asset: "basket:countries:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum de pays 12-1 (Asness, Liew & Stevens 1997 ; Asness, Moskowitz & Pedersen 2013)"
+    published: "1997-04"
+  - name: mom_commodities
+    asset: "basket:commodities:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum relatif des matières premières (Erb & Harvey 2006 ; AMP 2013)"
+    published: "2006-03"
+  - name: mom_fx
+    asset: "basket:fx:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum de devises (Menkhoff, Sarno, Schmeling & Schrimpf 2012)"
+    published: "2012-12"
+  - name: carry_fx
+    asset: "basket:fx:1d"
+    family: xs_carry
+    params: {top: 0.34, mode: long_short, rebalance: 21, smooth: 21}
+    rationale: "Carry de devises (Lustig & Verdelhan 2007 ; Koijen, Moskowitz, Pedersen & Vrugt 2018)"
+    published: "2007-03"
+  - name: trend_multi_asset
+    asset: "basket:multi_asset:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "Time-series momentum 12 mois diversifié (Moskowitz, Ooi & Pedersen 2012)"
+    published: "2012-05"
+  - name: trend_commodities
+    asset: "basket:commodities:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "TSMOM 12 mois sur matières premières (MOP 2012 ; Hurst, Ooi & Pedersen 2017)"
+    published: "2012-05"
+  - name: trend_fx
+    asset: "basket:fx:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "TSMOM 12 mois sur devises (MOP 2012)"
+    published: "2012-05"
+  - name: trend_crypto
+    asset: "basket:crypto:1d"
+    family: xs_trend
+    params: {lookback: 21, mode: long_short, weighting: inv_vol, rebalance: 5}
+    rationale: "Momentum série temporelle 1-4 semaines des cryptos (Liu & Tsyvinski 2021)"
+    published: "2021-06"
+  - name: lowvol_sectors
+    asset: "basket:sectors:1d"
+    family: xs_lowvol
+    params: {window: 252, top: 0.34, mode: long_only, rebalance: 21}
+    test: alpha
+    rationale: "Anomalie low-vol / low-beta (Baker, Bradley & Wurgler 2011 ; Frazzini & Pedersen 2014)"
+    published: "2011-01"
+  # Ajoutées le 2026-12-05, AVANT d'avoir regardé leur historique : elles comptent dans m (Holm et
+  # Bonferroni forward) et diversifient le portefeuille, le test le plus puissant.
+  - name: trend_bonds
+    asset: "basket:bonds:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "TSMOM 12 mois sur obligations (Moskowitz, Ooi & Pedersen 2012)"
+    published: "2012-05"
+  - name: lowvol_countries
+    asset: "basket:countries:1d"
+    family: xs_lowvol
+    params: {window: 252, top: 0.34, mode: long_only, rebalance: 21}
+    test: alpha
+    rationale: "Betting against beta sur indices pays (Frazzini & Pedersen 2014)"
+    published: "2014-01"
+  # Familles GROUPÉES (xs_pooled) : une famille mono-actif appliquée à tous les membres d'un panier,
+  # à poids égaux. Un seul test pour « la famille marche-t-elle sur ces actifs ? » ; le détail par
+  # actif est donné par un shrinkage empirique (`edgerunner prereg`), à titre informatif.
+  - name: tom_countries
+    asset: "basket:countries:1d"
+    family: xs_pooled
+    params: {base: turn_of_month, before: 1, after: 3}
+    test: alpha
+    rationale: "Effet tournant du mois, 35 pays (Lakonishok & Smidt 1988 ; McConnell & Xu 2008)"
+    published: "1988"
+  # Ajoutées le 2026-12-05 (note docs/recherche-pertinence-edges.md). Choisies sur la littérature,
+  # mais APRÈS avoir vu les résultats des versions ETF : leurs tests historiques couvrent en partie
+  # des années déjà regardées. Chacune compte dans m : la barre de Holm monte pour toutes.
+  #
+  # Historique long (paniers `research`) : même pari que la jumelle ETF / Yahoo (`trade_as`), sur
+  # 45 à 100 ans au lieu de 16. Le bot trade la jumelle ; le portefeuille forward ne compte le pari
+  # qu'une fois (la jumelle).
+  - name: carry_fx_long
+    asset: "basket:fx_long:1d"
+    family: xs_carry
+    params: {top: 0.34, mode: long_short, rebalance: 21, smooth: 21}
+    rationale: "Carry de devises sur FRED H.10 depuis 1971 (Lustig & Verdelhan 2007 ; KMPV 2018)"
+    published: "2007-03"
+    trade_as: carry_fx
+  - name: trend_fx_long
+    asset: "basket:fx_long:1d"
+    family: xs_trend
+    params: {lookback: 252, mode: long_short, weighting: inv_vol, rebalance: 21}
+    rationale: "TSMOM 12 mois sur devises depuis 1971 (MOP 2012)"
+    published: "2012-05"
+    trade_as: trend_fx
+  - name: mom_industries_long
+    asset: "basket:industries_long:1d"
+    family: xs_momentum
+    params: {lookback: 252, skip: 21, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Momentum d'industries 12-1 sur Ken French depuis 1926 (Moskowitz & Grinblatt 1999)"
+    published: "1999-08"
+    trade_as: mom_sectors
+  - name: lowvol_industries_long
+    asset: "basket:industries_long:1d"
+    family: xs_lowvol
+    params: {window: 252, top: 0.34, mode: long_only, rebalance: 21}
+    test: alpha
+    rationale: "Low-risk au niveau industrie depuis 1926 (Baker, Bradley & Taliaferro 2014 ; Frazzini & Pedersen 2014)"
+    published: "2011-01"
+    trade_as: lowvol_sectors
+  # Familles réservées à la piste pré-enregistrée (hors recherche exploratoire)
+  - name: trend_blend_multi_asset
+    asset: "basket:multi_asset:1d"
+    family: xs_trend_blend
+    params: {lookbacks: [21, 63, 252], weighting: inv_vol, mode: long_short, rebalance: 5}
+    rationale: "Trend multi-vitesses 1/3/12 mois (Goulding, Harvey & Mazzoleni 2023 ; Hurst, Ooi & Pedersen 2017)"
+    published: "2017-09"
+  - name: valmom_commodities
+    asset: "basket:commodities:1d"
+    family: xs_valmom
+    params: {lookback: 252, skip: 21, value_lag: 1260, value_window: 252, top: 0.34, mode: long_short, rebalance: 21}
+    rationale: "Value (renversement 5 ans) + momentum 12-1, 50/50 (Asness, Moskowitz & Pedersen 2013)"
+    published: "2013-06"
+  - name: funding_carry_crypto
+    asset: "basket:crypto:1d"
+    family: xs_funding_carry
+    params: {top: 0.34, mode: long_short, rebalance: 7, smooth: 7}
+    rationale: "Crypto carry : funding élevé = demande de levier, sous-performance du spot (Schmeling, Schrimpf & Todorov 2023)"
+    published: "2023-04"

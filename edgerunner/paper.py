@@ -58,7 +58,8 @@ class BookState:
 
 def step_book(state: BookState, close: pd.Series, signal: pd.Series, cost_bps: float,
               kill_drawdown: float = 1.0, open_: pd.Series | None = None,
-              short_cost_annual_bps: float = 0.0, ppy: float = 252.0) -> BookState:
+              short_cost_annual_bps: float = 0.0, ppy: float = 252.0,
+              fx_carry: pd.Series | None = None) -> BookState:
     """Joue les barres de `close` postérieures à `state.last_bar`, dans l'ordre.
 
     Convention identique au backtest : la position décidée à la clôture de t est
@@ -70,6 +71,7 @@ def step_book(state: BookState, close: pd.Series, signal: pd.Series, cost_bps: f
     sig = signal.reindex(new.index).astype(float).fillna(0.0).clip(-1.0, 1.0)
     opens = open_.reindex(new.index).astype(float) if open_ is not None else None
     carry = short_cost_annual_bps / 1e4 / max(ppy, 1.0)
+    fxc = fx_carry.reindex(new.index).ffill().fillna(0.0) if fx_carry is not None else None
     for ts, px in new.items():
         px = float(px)
         if not math.isfinite(px) or px <= 0:
@@ -85,11 +87,17 @@ def step_book(state: BookState, close: pd.Series, signal: pd.Series, cost_bps: f
         else:
             gross = state.position * asset_ret
         r = gross - cost - max(-state.position, 0.0) * carry
+        if fxc is not None:  # carry FX crédité au prorata des jours calendaires, comme le backtest
+            days = min(max((ts - state.last_bar).total_seconds() / 86400.0, 0.0), 10.0)
+            r += state.position * float(fxc.loc[ts]) * days / 365.0
         state.equity *= 1 + r
         state.peak = max(state.peak, state.equity)
         state.max_dd = max(state.max_dd, 1 - state.equity / state.peak if state.peak > 0 else 0.0)
         state.n_bars += 1
-        state.n_trades += int(turnover > 1e-12)
+        # un trade = une entrée en position ou un retournement (pas un ajustement de taille)
+        sg_new = 0 if abs(target) <= 1e-9 else (1 if target > 0 else -1)
+        sg_old = 0 if abs(state.position) <= 1e-9 else (1 if state.position > 0 else -1)
+        state.n_trades += int(sg_new != 0 and sg_new != sg_old)
         state.sum_r += r
         state.sum_r2 += r * r
         state.marks.append({"bar_ts": ts.isoformat(), "close": px, "position": state.position,

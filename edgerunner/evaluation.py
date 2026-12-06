@@ -18,6 +18,7 @@ Garde-fous statistiques contre les faux positifs :
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
 
@@ -266,8 +267,9 @@ def robust_trial_variance(trial_srs, n_obs: int, min_trials: int = 10) -> float:
     return max(mad ** 2, floor)
 
 
-def segment_metrics(r: np.ndarray, pos: np.ndarray, turnover: np.ndarray, ppy: float) -> dict:
-    trades = int((turnover > 1e-12).sum())
+def segment_metrics(r: np.ndarray, pos: np.ndarray, events: np.ndarray, ppy: float) -> dict:
+    """`events` = barres où un trade est ouvert (cf. `BacktestResult.trade_events`)."""
+    trades = int(np.asarray(events, bool).sum())
     active = r[np.abs(pos) > 0]
     gains, losses = active[active > 0].sum(), -active[active < 0].sum()
     return {
@@ -297,7 +299,7 @@ def evaluate(bt: BacktestResult, ppy: float, n_trials: int, var_trials: float | 
     """var_trials : variance (par période) des Sharpe entre essais ; None = variance sous H0."""
     r = bt.returns.to_numpy()
     pos = bt.positions.to_numpy()
-    to = bt.turnover.to_numpy()
+    to = bt.trade_events()
     a = bt.asset_returns.to_numpy()
     n = len(r)
     if n < min_bars:
@@ -364,14 +366,57 @@ def mean_tstat(r: np.ndarray, lags: int | None = None) -> float:
     return float(r.mean() / math.sqrt(max(s, 1e-30) / n))
 
 
-def watch_threshold(n_watched: int, n_looks: int, alpha: float) -> float:
-    """z unilatéral exigé d'un candidat : Bonferroni sur tous les candidats jamais suivis ET
-    sur les regards successifs (checkpoints) : P(au moins une fausse confirmation) <= alpha."""
-    m = max(int(n_watched), 1) * max(int(n_looks), 1)
-    return float(stats.norm.ppf(1.0 - alpha / m))
+def _no_crossing(c: float, n_looks: int, h: float = 0.01) -> float:
+    """P(Z_k < c pour k = 1..K) sous H0, Z_k = S_k/√k et S marche aléatoire gaussienne à
+    incréments N(0, 1) (regards à information k/K). Intégration numérique récursive de la
+    densité de S_k, tronquée à chaque regard (Armitage, McPherson & Rowe 1969)."""
+    from scipy.signal import fftconvolve
+
+    lo = -9.0 * math.sqrt(n_looks)
+    x = np.arange(lo, c * math.sqrt(n_looks) + h, h)
+    kx = np.arange(-9.0, 9.0 + h / 2, h)
+    kern = stats.norm.pdf(kx) * h
+    f = np.where(x < c, stats.norm.pdf(x), 0.0)
+    for k in range(2, n_looks + 1):
+        f = fftconvolve(f, kern, mode="same")
+        f = np.where(x < c * math.sqrt(k), np.maximum(f, 0.0), 0.0)
+    return float(f.sum() * h)
 
 
-def watch_verdict(fwd_returns: np.ndarray, n_watched: int, min_bars: int, max_bars: int,
+@functools.lru_cache(maxsize=4096)
+def _z_sequential(alpha: float, n_looks: int) -> float:
+    lo = float(stats.norm.ppf(1.0 - alpha))                # un seul regard
+    if n_looks <= 1:
+        return lo
+    hi = float(stats.norm.ppf(1.0 - alpha / n_looks))      # Bonferroni sur les regards
+    for _ in range(60):
+        mid = 0.5 * (lo + hi)
+        if 1.0 - _no_crossing(mid, n_looks) > alpha:
+            lo = mid
+        else:
+            hi = mid
+    return min(hi, float(stats.norm.ppf(1.0 - alpha / n_looks)))
+
+
+def z_sequential(alpha: float, n_looks: int) -> float:
+    """Seuil constant (Pocock 1977) pour K regards successifs sur des données CUMULÉES :
+    P(au moins un franchissement sous H0) = alpha. Les regards sont très corrélés (le k-ième
+    contient le précédent) : Bonferroni sur les regards (alpha/K) est inutilement sévère.
+    Ex. K = 5, alpha = 2,5 % : 2,41 au lieu de 2,58. Jamais au-dessus de Bonferroni."""
+    a = min(max(float(alpha), 1e-12), 0.5)
+    return _z_sequential(float(f"{a:.10g}"), max(int(n_looks), 1))
+
+
+def watch_threshold(n_watched: float, n_looks: int, alpha: float) -> float:
+    """z unilatéral exigé d'un candidat : Bonferroni entre tous les candidats jamais suivis, puis
+    seuil séquentiel de Pocock sur ses regards successifs (checkpoints) : P(au moins une fausse
+    confirmation) <= alpha. Bonferroni pondéré : `n_watched` = W / w_i (poids total / poids du
+    candidat) ; la somme des α_i = α·w_i/W vaut toujours α. Poids égaux : nombre de candidats.
+    L'échec anticipé (t < 0) ne fait qu'arrêter plus tôt : il ne peut qu'abaisser le risque."""
+    return z_sequential(alpha / max(float(n_watched), 1.0), n_looks)
+
+
+def watch_verdict(fwd_returns: np.ndarray, n_watched: float, min_bars: int, max_bars: int,
                   alpha: float, holding: float = 1.0) -> dict:
     """Juge un candidat de la watchlist sur ses rendements FORWARD (postérieurs au gel).
 
