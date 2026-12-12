@@ -1,11 +1,21 @@
 # Déploiement 24/7 sur un VPS : `docker compose up -d`
 # (stop_grace_period laisse au runner le temps de finir l'unité en cours sur SIGTERM)
+# Le VPS partage la machine avec les rails de trading_bot : plafonds CPU/RAM, et oom_score_adj
+# fait tuer ce conteneur avant eux si la mémoire manque.
 services:
   edgerunner:
     build: .
+    container_name: edgerunner
     restart: unless-stopped
     stop_grace_period: 60s
+    cpus: 0.75
+    mem_limit: 1g
+    memswap_limit: 1g
+    oom_score_adj: 800
     volumes:
       - ./data:/data
     ports:
       - "127.0.0.1:8050:8050"   # exposé en local uniquement ; passer par un tunnel SSH
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
